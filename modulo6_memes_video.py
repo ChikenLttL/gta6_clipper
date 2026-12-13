@@ -35,12 +35,26 @@ PID_VMEMES_FILE = DATA_DIR / "publicador_vmemes.pid"
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
-MODELOS_TEXTO = [
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
-]
+try:
+    from modulo2_agente import MODELOS_RESPALDO as _MODELOS_BASE_VM
+except Exception:
+    _MODELOS_BASE_VM = [
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-pro",
+    ]
+
+MODELOS_TEXTO = list(_MODELOS_BASE_VM)
+_MODELOS_VM_NO_DISPONIBLES: set[str] = set()
+_ULTIMO_MODELO_VM_OK: str | None = None
+
+def _args_cookies_ytdlp() -> list[str]:
+    for cand in (BASE_DIR / "cookies.txt", Path("./cookies.txt")):
+        if cand.is_file():
+            return ["--cookies", str(cand.resolve())]
+    return []
 
 class CopyVideoMemeEspanol(BaseModel):
     titulo_redes: str = Field(
@@ -199,16 +213,20 @@ def normalizar_hashtags_vmeme(tags_str: str) -> str:
     if not tags_str:
         return default_t
     tokens = re.split(r"[\s,]+", tags_str.strip())
-    limpios = [
-        f"#{re.sub(r'[^\wÁÉÍÓÚÜÑáéíóúüñ]', '', t)}"
-        for t in tokens
-        if re.sub(r"[^\wÁÉÍÓÚÜÑáéíóúüñ]", "", t)
-    ]
+    limpios = []
+    vistos = set()
+    for t in tokens:
+        w = re.sub(r"[^\wÁÉÍÓÚÜÑáéíóúüñ]", "", t)
+        if w:
+            tag = f"#{w}"
+            if tag.lower() not in vistos:
+                vistos.add(tag.lower())
+                limpios.append(tag)
     return " ".join(limpios[:5]) if limpios else default_t
 
 def obtener_resolucion_y_duracion_video(ruta_mp4: Path) -> tuple[int, int, float]:
     cmd = [FFMPEG_EXE, "-i", str(ruta_mp4.resolve())]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore")
     ancho, alto = 0, 0
     duracion = 15.0
 
@@ -225,15 +243,23 @@ def obtener_resolucion_y_duracion_video(ruta_mp4: Path) -> tuple[int, int, float
     return ancho, alto, duracion
 
 def generar_copy_espanol_para_vmeme(titulo_orig: str) -> dict:
+    global _ULTIMO_MODELO_VM_OK
     titulo_limpio = re.sub(r"#\S+", "", titulo_orig).strip()
     prompt = f"""
     Eres el creador de 'ChikenClips' (página hispana de GTA VI).
     Este es el título de un video corto de humor sobre GTA 6: "{titulo_limpio}".
     Escribe un título muy gracioso y llamativo en español latino (máximo 55 caracteres, sin hashtags)
-    y 5 hashtags separados por espacio empezando con #.
+    y de 4 a 5 hashtags relevantes separados por espacio empezando con #.
     """
     if client:
+        orden_modelos = []
+        if _ULTIMO_MODELO_VM_OK and _ULTIMO_MODELO_VM_OK not in _MODELOS_VM_NO_DISPONIBLES:
+            orden_modelos.append(_ULTIMO_MODELO_VM_OK)
         for mod in MODELOS_TEXTO:
+            if mod not in _MODELOS_VM_NO_DISPONIBLES and mod not in orden_modelos:
+                orden_modelos.append(mod)
+
+        for mod in orden_modelos:
             try:
                 resp = client.models.generate_content(
                     model=mod,
@@ -245,10 +271,15 @@ def generar_copy_espanol_para_vmeme(titulo_orig: str) -> dict:
                     ),
                 )
                 if resp and resp.text:
+                    _ULTIMO_MODELO_VM_OK = mod
                     d = json.loads(resp.text)
                     d["hashtags"] = normalizar_hashtags_vmeme(d.get("hashtags", ""))
                     return d
-            except Exception:
+            except Exception as e:
+                if "404" in str(e) or "NOT_FOUND" in str(e):
+                    _MODELOS_VM_NO_DISPONIBLES.add(mod)
+                    if _ULTIMO_MODELO_VM_OK == mod:
+                        _ULTIMO_MODELO_VM_OK = None
                 continue
 
     base_t = titulo_limpio[:52] if len(titulo_limpio) > 5 else "Esperando a que por fin salga GTA 6 😂🔥"
@@ -259,9 +290,9 @@ def generar_copy_espanol_para_vmeme(titulo_orig: str) -> dict:
 
 def es_titulo_valido_espanol_gta6(titulo: str) -> bool:
     """
-    Garantiza dos cosas:
-    1) Que el título mencione OBLIGATORIAMENTE a GTA / Rockstar / Vice City (nunca videos random).
-    2) Que no tenga frases típicas en inglés.
+    Garantiza:
+    1) Que el título mencione OBLIGATORIAMENTE a GTA / Rockstar / Vice City.
+    2) Que no tenga frases típicas en inglés ni spam/clickbait/marcas de agua (TikTok, Reels, APK, etc.).
     """
     if not titulo:
         return False
@@ -280,7 +311,124 @@ def es_titulo_valido_espanol_gta6(titulo: str) -> bool:
     if any(p in t_low for p in palabras_ing):
         return False
 
+    # 3. Bloquear marcas de agua obvias (TikTok/Reels/CapCut) y clickbait/spam
+    palabras_spam = (
+        "tiktok", "tik tok", "reels", "capcut", "descargar gratis", "apk",
+        "android download", "free download", "mediafire", "link en",
+        "sorteo", "giveaway", "compilacion", "compilación", "compilation",
+        "gameplay filtrado real", "beta gratis"
+    )
+    if any(s in t_low for s in palabras_spam):
+        return False
+
     return True
+
+def _buscar_candidatos_vmemes_ytdlp(usados: set[str]) -> list[dict]:
+    """
+    Busca Shorts/videos cortos de memes de GTA 6 usando yt-dlp (sin scraping HTML frágil),
+    filtrando por duración corta real (5s–55s) y título limpio antes de descargar.
+    """
+    candidatos = []
+    cookies_args = _args_cookies_ytdlp()
+    consultas = [
+        "cuando salga gta 6 meme shorts",
+        "esperando gta 6 meme shorts",
+        "gta 6 humor español shorts",
+        "mi pc con gta 6 meme shorts",
+        "pov gta 6 español shorts",
+        "gta 6 memes en español shorts",
+    ]
+
+    for q in consultas:
+        cmd_search = [
+            sys.executable, "-m", "yt_dlp",
+            *cookies_args,
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            f"ytsearch12:{q}",
+        ]
+        try:
+            print(f"   -> [yt-dlp Search] Buscando Shorts de memes: '{q}'...")
+            res = subprocess.run(
+                cmd_search,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=35
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                continue
+            data = json.loads(res.stdout)
+            for ent in data.get("entries", []) or []:
+                if not ent:
+                    continue
+                vid_id = str(ent.get("id") or "").strip()
+                titulo = str(ent.get("title") or "").strip()
+                dur = ent.get("duration")
+                if not vid_id or vid_id in usados:
+                    continue
+                if dur is not None and not (5 <= float(dur) <= 55):
+                    continue
+                if not es_titulo_valido_espanol_gta6(titulo):
+                    continue
+                candidatos.append({
+                    "id": vid_id,
+                    "titulo_original": titulo,
+                    "url_video": f"https://www.youtube.com/shorts/{vid_id}",
+                    "views": int(ent.get("view_count") or 0),
+                })
+        except Exception as e:
+            print(f"   [Aviso Búsqueda Shorts] {e}")
+
+    return candidatos
+
+def _descargar_vmeme_seguro(url_video: str, ruta_mp4: Path) -> bool:
+    """Descarga un Short usando clientes por defecto de yt-dlp (+ cookies.txt si existe) y fallback tv_samsung."""
+    cookies_args = _args_cookies_ytdlp()
+    intentos = [
+        [
+            sys.executable, "-m", "yt_dlp",
+            *cookies_args,
+            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+            "--ffmpeg-location", FFMPEG_EXE,
+            "--merge-output-format", "mp4",
+            "--no-playlist",
+            "-o", str(ruta_mp4.resolve()),
+            url_video
+        ],
+        [
+            sys.executable, "-m", "yt_dlp",
+            "--extractor-args", "youtube:player_client=tv_samsung,web_embedded",
+            *cookies_args,
+            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+            "--ffmpeg-location", FFMPEG_EXE,
+            "--merge-output-format", "mp4",
+            "--no-playlist",
+            "-o", str(ruta_mp4.resolve()),
+            url_video
+        ],
+    ]
+    for cmd in intentos:
+        if ruta_mp4.exists():
+            try:
+                os.remove(ruta_mp4)
+            except OSError:
+                pass
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=55
+        )
+        if res.returncode == 0 and ruta_mp4.exists() and ruta_mp4.stat().st_size >= 25000:
+            return True
+    return False
 
 def extraer_shorts_verticales_reales_youtube(page, usados: set[str]) -> list[dict]:
     """
@@ -352,44 +500,25 @@ def extraer_shorts_verticales_reales_youtube(page, usados: set[str]) -> list[dic
 def buscar_y_descargar_memes_video_gta6(cantidad_deseada: int = 8) -> list[dict]:
     preparar_directorios_vmemes()
     usados = cargar_historial_vmemes()
-    candidatos = []
 
-    print("-> [Cazador de Shorts Verticales GTA 6] Abriendo filtro nativo de Shorts 9:16 en español...")
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=False,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--window-position=-2000,0",
-                "--window-size=1280,900"
-            ]
-        )
-        context = browser.new_context(
-            locale="es-ES",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-        )
-        page = context.new_page()
+    print("-> [Cazador de Shorts Verticales GTA 6 v2] Buscando Shorts 9:16 en español vía yt-dlp...")
+    candidatos = _buscar_candidatos_vmemes_ytdlp(usados)
 
-        candidatos.extend(extraer_shorts_verticales_reales_youtube(page, usados))
+    if len(candidatos) < cantidad_deseada:
+        print("   -> [Auto-Reset Historial] Pocos Shorts nuevos; limpiando historial previo para traer resultados frescos...")
+        limpiar_historial_vmemes()
+        usados = set()
+        candidatos = _buscar_candidatos_vmemes_ytdlp(usados)
 
-        # Si el historial ya tenía bloqueados los resultados anteriores, limpiarlo automáticamente
-        if len(candidatos) < cantidad_deseada:
-            print("   -> [Auto-Reset Historial] Limpiando historial previo para traer Shorts frescos...")
-            limpiar_historial_vmemes()
-            usados = set()
-            candidatos.extend(extraer_shorts_verticales_reales_youtube(page, usados))
-
-        browser.close()
-
-    # Eliminar duplicados manteniendo orden
+    # Eliminar duplicados priorizando los de mayor alcance
     vistos = set()
     unicos = []
-    for c in candidatos:
+    for c in sorted(candidatos, key=lambda x: x.get("views", 0), reverse=True):
         if c["id"] not in vistos:
             vistos.add(c["id"])
             unicos.append(c)
 
-    print(f"-> ¡{len(unicos)} Shorts verticales de GTA 6 encontrados! Descargando los primeros {cantidad_deseada}...")
+    print(f"-> ¡{len(unicos)} Shorts candidatos de GTA 6 encontrados! Descargando hasta {cantidad_deseada}...")
 
     fecha_hoy = datetime.now().strftime("%Y-%m-%d")
     carpeta_hoy = VID_MEMES_OUT_DIR / fecha_hoy
@@ -403,32 +532,20 @@ def buscar_y_descargar_memes_video_gta6(cantidad_deseada: int = 8) -> list[dict]
         ruta_mp4 = carpeta_hoy / f"vmeme_gta6_{vid_id}.mp4"
         print(f"   -> Descargando Short #{vid_id}: {cand['titulo_original'][:58]}...")
 
-        # Pedimos a yt-dlp priorizar stream vertical (height > width) de hasta 1080p
-        cmd_dl = [
-            sys.executable, "-m", "yt_dlp",
-            "--extractor-args", "youtube:player_client=android,web",
-            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-            "--ffmpeg-location", FFMPEG_EXE,
-            "--merge-output-format", "mp4",
-            "--no-playlist",
-            "-o", str(ruta_mp4.resolve()),
-            cand["url_video"]
-        ]
         try:
-            subprocess.run(cmd_dl, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=55)
-            if not ruta_mp4.exists() or ruta_mp4.stat().st_size < 25000:
+            if not _descargar_vmeme_seguro(cand["url_video"], ruta_mp4):
                 print(f"      [Saltado] No se pudo bajar #{vid_id}.")
                 continue
 
             ancho, alto, dur_real = obtener_resolucion_y_duracion_video(ruta_mp4)
-            if ancho <= 0 or alto <= 0 or ancho >= alto:
-                print(f"      [Descartado por Horizontal ({ancho}x{alto})] #{vid_id} eliminado.")
+            if ancho <= 0 or alto <= 0 or ancho >= alto or min(ancho, alto) < 480:
+                print(f"      [Descartado por Resolución/Orientación ({ancho}x{alto})] #{vid_id} eliminado.")
                 os.remove(ruta_mp4)
                 guardar_en_historial_vmemes(vid_id)
                 continue
 
-            if dur_real > 65:
-                print(f"      [Descartado por Largo ({dur_real:.0f}s)] #{vid_id} eliminado.")
+            if dur_real < 5.0 or dur_real > 55.0:
+                print(f"      [Descartado por Duración ({dur_real:.1f}s, fuera de 5–55s)] #{vid_id} eliminado.")
                 os.remove(ruta_mp4)
                 guardar_en_historial_vmemes(vid_id)
                 continue
@@ -446,7 +563,7 @@ def buscar_y_descargar_memes_video_gta6(cantidad_deseada: int = 8) -> list[dict]
                 "publicado": False
             }
             aprobados.append(obj_v)
-            print(f"   [+{len(aprobados)}/{cantidad_deseada} SHORT VERTICAL GUARDADO ({ancho}x{alto})] {titulo_completo}")
+            print(f"   [+{len(aprobados)}/{cantidad_deseada} SHORT VERTICAL GUARDADO ({ancho}x{alto}, {dur_real:.0f}s)] {titulo_completo}")
         except Exception as e:
             print(f"      [Aviso Descarga] {e}")
             continue

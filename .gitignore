@@ -58,6 +58,7 @@ venv/
 Thumbs.db
 
 # Assets de marca y memes locales
+assets/
 memes/
 watermark.png
 logo_base.png

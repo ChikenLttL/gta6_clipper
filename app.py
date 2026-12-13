@@ -31,6 +31,8 @@ from modulo3_editor import (
     producir_clips,
     OUTPUT_BASE,
     TEMP_VID_DIR,
+    WATERMARK_FILE,
+    procesar_y_guardar_logo_watermark,
     obtener_info_video,
     descargar_video_completo_cache,
 )
@@ -913,6 +915,29 @@ with st.sidebar:
             st.toast(f"🧹 Caché temporal limpia: {n_borrados} archivos eliminados ({mb_lib} MB liberados).")
         else:
             st.toast("✨ La caché temporal ya estaba limpia.")
+
+    st.divider()
+    st.subheader("🎨 Logo de Marca de Agua")
+    if WATERMARK_FILE.exists() and WATERMARK_FILE.stat().st_size > 100:
+        st.image(str(WATERMARK_FILE), caption="Logo activo (watermark.png)", width=110)
+    else:
+        st.warning("⚠️ Sin `watermark.png` activo. Sube un logo abajo para estamparlo sobre `@CHIKENCLIPS`.")
+
+    logo_subido = st.file_uploader(
+        "Subir / reemplazar logo:",
+        type=["png", "jpg", "jpeg", "webp"],
+        key="upl_logo_watermark"
+    )
+    if logo_subido is not None:
+        firma_logo = f"{logo_subido.name}_{logo_subido.size}"
+        if st.session_state.get("_ultimo_logo_guardado") != firma_logo:
+            try:
+                procesar_y_guardar_logo_watermark(logo_subido.getvalue(), WATERMARK_FILE)
+                st.session_state["_ultimo_logo_guardado"] = firma_logo
+                st.success("✅ Logo guardado en `watermark.png` con transparencia limpia.")
+                st.rerun()
+            except Exception as e_logo:
+                st.error(f"No se pudo guardar el logo: {e_logo}")
 
     st.divider()
     st.subheader("📡 Vigilante de Clips (.MP4)")

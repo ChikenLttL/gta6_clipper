@@ -236,30 +236,109 @@ def descargar_video_completo_cache(source: str, nombre_proyecto: str = "serie") 
 
     return str(archivo_final)
 
+def procesar_y_guardar_logo_watermark(origen, destino: Path = WATERMARK_FILE) -> Path:
+    """
+    Convierte una imagen (ruta o bytes) a watermark.png RGBA limpio (máx 512x512).
+    Si la imagen no trae canal alfa real (ej. JPG o PNG opaco), limpia el fondo uniforme
+    detectado en las esquinas para dejar transparencia limpia.
+    """
+    import io
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image
+
+        if isinstance(origen, (bytes, bytearray)):
+            im = Image.open(io.BytesIO(origen))
+        else:
+            im = Image.open(Path(origen))
+
+        im = im.convert("RGBA")
+        arr = np.array(im)
+        alpha = arr[:, :, 3]
+        tiene_transparencia = bool((alpha < 250).any())
+
+        if not tiene_transparencia:
+            # Detectar color de fondo predominante en las 4 esquinas y volverlo transparente si es uniforme
+            h_im, w_im = arr.shape[:2]
+            esquinas = np.array([
+                arr[0, 0, :3],
+                arr[0, w_im - 1, :3],
+                arr[h_im - 1, 0, :3],
+                arr[h_im - 1, w_im - 1, :3],
+            ], dtype=np.int16)
+            bg_ref = np.median(esquinas, axis=0)
+            disp_esq = np.max(np.abs(esquinas - bg_ref))
+            if disp_esq <= 30:
+                dist = np.max(np.abs(arr[:, :, :3].astype(np.int16) - bg_ref), axis=2)
+                mascara_bg = dist <= 28
+                arr[mascara_bg, 3] = 0
+                im = Image.fromarray(arr, mode="RGBA")
+
+        bbox = im.getbbox()
+        if bbox:
+            im = im.crop(bbox)
+
+        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        im.save(destino, format="PNG", optimize=True)
+        return destino
+    except Exception as e_pil:
+        if isinstance(origen, (bytes, bytearray)):
+            raise RuntimeError(f"No se pudo procesar el logo con Pillow: {e_pil}")
+        cmd_wm = [
+            FFMPEG_EXE, "-y",
+            "-i", str(Path(origen).resolve()),
+            "-vf", "scale=512:512:force_original_aspect_ratio=decrease,format=rgba",
+            str(destino.resolve())
+        ]
+        res_wm = subprocess.run(
+            cmd_wm,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore"
+        )
+        if res_wm.returncode != 0 or not destino.exists():
+            detalle = (res_wm.stderr or "").strip()[-400:]
+            raise RuntimeError(f"Falló conversión de logo (Pillow: {e_pil} | FFmpeg: {detalle})")
+        return destino
+
 def asegurar_marca_de_agua() -> Path | None:
     if WATERMARK_FILE.exists() and WATERMARK_FILE.stat().st_size > 100:
+        print(f"      -> [Marca de Agua] Logo activo: {WATERMARK_FILE.resolve()}")
         return WATERMARK_FILE
 
-    posibles_logos = [
-        BASE_DIR / "logo_base.png",
-        BASE_DIR / "logo_base.jpg",
-        BASE_DIR / "logo_base.jpeg",
-        BASE_DIR / "logo.png",
-        BASE_DIR / "logo.jpg",
-        BASE_DIR / "watermark.jpg",
+    carpetas_busqueda = [BASE_DIR, BASE_DIR / "assets"]
+    patrones = [
+        "watermark.png", "watermark.webp", "watermark.jpg", "watermark.jpeg",
+        "logo*.png", "logo*.webp", "logo*.jpg", "logo*.jpeg",
+        "*chiken*.png", "*chiken*.webp", "*chiken*.jpg", "*chiken*.jpeg",
+        "icono.png",
     ]
-    for cand in posibles_logos:
-        if cand.exists():
-            print(f"      -> Generando automáticamente watermark.png transparente desde '{cand.name}'...")
-            cmd_wm = [
-                FFMPEG_EXE, "-y",
-                "-i", str(cand.resolve()),
-                "-vf", "scale=240:-2,format=rgba,colorchannelmixer=aa=0.65",
-                str(WATERMARK_FILE.resolve())
-            ]
-            subprocess.run(cmd_wm, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if WATERMARK_FILE.exists():
+    candidatos: list[Path] = []
+    vistos: set[Path] = set()
+    for carpeta in carpetas_busqueda:
+        if not carpeta.exists():
+            continue
+        for pat in patrones:
+            for p in sorted(carpeta.glob(pat)):
+                if p.is_file() and p.stat().st_size > 100:
+                    rp = p.resolve()
+                    if rp not in vistos:
+                        vistos.add(rp)
+                        candidatos.append(p)
+
+    for cand in candidatos:
+        try:
+            print(f"      -> [Marca de Agua] Generando watermark.png RGBA desde '{cand}'...")
+            procesar_y_guardar_logo_watermark(cand, WATERMARK_FILE)
+            if WATERMARK_FILE.exists() and WATERMARK_FILE.stat().st_size > 100:
+                print(f"      -> [Marca de Agua] Logo listo en: {WATERMARK_FILE.resolve()}")
                 return WATERMARK_FILE
+        except Exception as e_wm:
+            print(f"      [Aviso Marca de Agua] No se pudo convertir '{cand.name}': {e_wm}")
+
+    print("      [Aviso Marca de Agua] No se encontró ningún logo en la raíz ni en ./assets/. Sube uno desde la barra lateral.")
     return None
 
 def preparar_carpetas(nombre_proyecto: str) -> Path:
@@ -900,13 +979,14 @@ def renderizar_vertical_con_subtitulos(video_in: Path, ruta_ass: Path, video_out
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[base]"
         )
 
-    wm_y = 695 if modo_camara != "blur" else 380
+    arroba_y = 850 if modo_camara != "blur" else 535
 
     if tiene_wm:
+        print(f"      -> [Marca de Agua] Aplicando overlay desde: {wm_path.resolve()}")
         filtro_complejo = (
             f"{base_v};"
-            f"[1:v]scale=150:-2,format=rgba,colorchannelmixer=aa=0.75[wm];"
-            f"[base][wm]overlay=880:{wm_y}:eof_action=pass[base_wm];"
+            f"[1:v]scale=150:150:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=0.82[wm];"
+            f"[base][wm]overlay=x='min(W-w-20,max(20,955-w/2))':y='max(20,{arroba_y}-h-8)':eof_action=pass[base_wm];"
             f"[base_wm]format=yuv420p,ass='{ruta_ass_ffmpeg}'[v]"
         )
         cmd = [

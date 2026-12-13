@@ -8,14 +8,25 @@ import ctypes
 import hashlib
 import urllib.parse
 import subprocess
+import xml.etree.ElementTree as ET
+from html import unescape
 from datetime import datetime, timedelta
 from pathlib import Path
+import requests
+from PIL import Image
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from playwright.sync_api import sync_playwright
 import imageio_ffmpeg
+from bot_ui_helpers import (
+    cerrar_popups_intrusivos,
+    escribir_texto_robusto,
+    esperar_carga_media_meta,
+    guardar_captura_debug,
+    registrar_log_programador,
+)
 
 load_dotenv()
 FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
@@ -38,12 +49,32 @@ PID_MEMES_FILE = DATA_DIR / "publicador_memes.pid"
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
-MODELOS_VISION = [
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
-]
+try:
+    from modulo2_agente import MODELOS_RESPALDO as _MODELOS_BASE
+except Exception:
+    _MODELOS_BASE = [
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-pro",
+    ]
+
+MODELOS_VISION = list(_MODELOS_BASE)
+_MODELOS_VISION_NO_DISPONIBLES: set[str] = set()
+_ULTIMO_MODELO_VISION_OK: str | None = None
+
+DOMINIOS_BLOQUEADOS_IMG = (
+    "ifunny", "9gag", "memedroid", "shutterstock", "gettyimages",
+    "alamy", "istockphoto", "dreamstime", "depositphotos", "watermark",
+    "tiktok.com", "tiktokcdn"
+)
+
+HTTP_HEADERS_BUSQUEDA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, application/xml, text/xml, */*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+}
 
 class EvaluacionPostGTA6(BaseModel):
     es_valido: bool = Field(
@@ -84,7 +115,7 @@ class EvaluacionPostGTA6(BaseModel):
         description="Segundo párrafo corto que empiece con '#Rockstar está apostando por...' y cierre con '¡UNA COMPLETA LOCURA!'"
     )
     hashtags: str = Field(
-        description="7 hashtags separados por espacio empezando TODOS con # (ej. #ChikenClips #Rockstar #Videojuegos #Gaming #Gamer #GTA6 #GTAVI)"
+        description="De 4 a 5 hashtags relevantes separados por espacio empezando TODOS con # (ej. #GTA6 #GTAVI #Rockstar #Gaming #ChikenClips)"
     )
 
 def preparar_perfil_navegador_memes():
@@ -234,136 +265,229 @@ def limpiar_historial_busqueda_memes():
             pass
 
 def normalizar_hashtags_post(tags_str: str) -> str:
-    default_tags = "#ChikenClips #Rockstar #Videojuegos #Gaming #Gamer #GTA6 #GTAVI"
+    default_tags = "#GTA6 #GTAVI #Rockstar #Gaming #ChikenClips"
     if not tags_str:
         return default_tags
     tokens = re.split(r"[\s,]+", tags_str.strip())
     limpios = []
+    vistos = set()
     for t in tokens:
         w = re.sub(r"[^\wÁÉÍÓÚÜÑáéíóúüñ]", "", t)
         if w:
-            limpios.append(f"#{w}")
-    return " ".join(limpios[:7]) if limpios else default_tags
+            tag = f"#{w}"
+            if tag.lower() not in vistos:
+                vistos.add(tag.lower())
+                limpios.append(tag)
+    return " ".join(limpios[:5]) if limpios else default_tags
+
+def _calcular_dhash_imagen(im: Image.Image) -> str:
+    """Hash perceptual ligero (8x8) para detectar memes/capturas duplicadas aunque cambie la URL."""
+    gris = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = list(gris.getdata())
+    bits = []
+    for fila in range(8):
+        offset = fila * 9
+        for col in range(8):
+            bits.append("1" if px[offset + col] > px[offset + col + 1] else "0")
+    return f"dhash_{int(''.join(bits), 2):016x}"
+
+def _validar_calidad_imagen_local(ruta_imagen: Path) -> tuple[bool, str, tuple[int, int], str]:
+    """
+    Filtros duros de calidad antes de llamar a Gemini:
+    - Tamaño mínimo >= 25 KB
+    - Resolución mínima >= 600px en el lado corto
+    - Relación de aspecto válida entre 0.55 y 2.10 (sin banners alargados ni miniaturas)
+    - Devuelve (ok, motivo, (w, h), dhash)
+    """
+    if not ruta_imagen.exists() or ruta_imagen.stat().st_size < 25000:
+        return False, "archivo muy pequeño (<25KB)", (0, 0), ""
+    try:
+        with Image.open(ruta_imagen) as im:
+            im.load()
+            w, h = im.size
+            if min(w, h) < 600:
+                return False, f"baja resolución ({w}x{h})", (w, h), ""
+            ratio = w / max(1, h)
+            if ratio < 0.55 or ratio > 2.10:
+                return False, f"proporción inválida ({w}x{h}, ratio {ratio:.2f})", (w, h), ""
+            dhash = _calcular_dhash_imagen(im)
+            return True, "ok", (w, h), dhash
+    except Exception as e:
+        return False, f"imagen corrupta ({e})", (0, 0), ""
+
+def _es_url_imagen_limpia(url_img: str) -> bool:
+    if not url_img or not url_img.startswith(("http://", "https://")):
+        return False
+    u_low = url_img.lower()
+    if any(dom in u_low for dom in DOMINIOS_BLOQUEADOS_IMG):
+        return False
+    u_sin_q = u_low.split("?")[0]
+    return (
+        u_sin_q.endswith((".jpg", ".jpeg", ".png", ".webp"))
+        or "i.redd.it/" in u_low
+        or "preview.redd.it/" in u_low
+    )
+
+def _recolectar_reddit_json(usados: set[str], modo_busqueda: str) -> list[dict]:
+    candidatos = []
+    endpoints = [
+        ("GTA6", "https://www.reddit.com/r/GTA6/top.json?t=week&limit=35", 50),
+        ("GTA6", "https://www.reddit.com/r/GTA6/top.json?t=month&limit=35", 80),
+        ("GTA6", "https://www.reddit.com/r/GTA6/hot.json?limit=30", 40),
+        ("GrandTheftAutoVI", "https://www.reddit.com/r/GrandTheftAutoVI/top.json?t=month&limit=30", 35),
+        ("RockstarGames", "https://www.reddit.com/r/RockstarGames/top.json?t=month&limit=25", 25),
+    ]
+    if modo_busqueda in ("todos", "memes"):
+        endpoints.extend([
+            ("okbuddyalligator", "https://www.reddit.com/r/okbuddyalligator/top.json?t=month&limit=30", 35),
+            ("GTA", "https://www.reddit.com/r/GTA/top.json?t=week&limit=30", 60),
+            ("videojuegos", "https://www.reddit.com/r/videojuegos/top.json?t=month&limit=25", 15),
+        ])
+
+    headers_red = {
+        "User-Agent": "ChikenClipsCurator/2.0 (by /u/chikenclips_bot)",
+        "Accept": "application/json",
+    }
+
+    for sub, url_ep, min_score in endpoints:
+        try:
+            print(f"   -> [Reddit JSON] Consultando r/{sub}...")
+            resp = requests.get(url_ep, headers=headers_red, timeout=14)
+            if resp.status_code != 200:
+                continue
+            hijos = resp.json().get("data", {}).get("children", [])
+            for child in hijos:
+                d = child.get("data", {})
+                if not d:
+                    continue
+                if d.get("over_18") or d.get("spoiler") or d.get("stickied") or d.get("is_video"):
+                    continue
+                score = int(d.get("score") or 0)
+                if score < min_score:
+                    continue
+
+                titulo = str(d.get("title") or "").strip()
+                if not titulo:
+                    continue
+                if sub in ("GTA", "videojuegos", "RockstarGames"):
+                    t_low = titulo.lower()
+                    if not any(k in t_low for k in ("gta 6", "gta6", "gta vi", "vice city", "rockstar", "lucia", "jason", "leonida")):
+                        continue
+
+                url_img = str(d.get("url_overridden_by_dest") or d.get("url") or "").strip()
+                url_img = unescape(url_img)
+                if not _es_url_imagen_limpia(url_img):
+                    prev_imgs = d.get("preview", {}).get("images", [])
+                    if prev_imgs:
+                        url_img = unescape(str(prev_imgs[0].get("source", {}).get("url") or ""))
+                if not _es_url_imagen_limpia(url_img):
+                    continue
+
+                pid = re.sub(r"[^\w]", "", str(d.get("id") or ""))[:12]
+                if not pid:
+                    pid = hashlib.md5(url_img.encode("utf-8")).hexdigest()[:10]
+                url_hash = f"url_{hashlib.md5(url_img.encode('utf-8')).hexdigest()[:12]}"
+                if pid in usados or url_hash in usados:
+                    continue
+
+                candidatos.append({
+                    "id": pid,
+                    "url_hash": url_hash,
+                    "titulo_original": titulo,
+                    "flair": str(d.get("link_flair_text") or sub),
+                    "score": score,
+                    "url_img": url_img,
+                    "fuente": f"reddit:r/{sub}",
+                })
+        except Exception as e:
+            print(f"   [Aviso Reddit JSON r/{sub}] {e}")
+
+    return candidatos
+
+def _extraer_imagen_de_item_rss(item_el) -> str:
+    # 1. <media:content url="..."> o <media:thumbnail url="...">
+    for elem in item_el.iter():
+        tag_low = elem.tag.lower()
+        if tag_low.endswith(("content", "thumbnail", "enclosure")):
+            u = elem.attrib.get("url", "")
+            tipo = elem.attrib.get("type", "").lower()
+            if u and ("image" in tipo or _es_url_imagen_limpia(u)):
+                return unescape(u.strip())
+    # 2. <img src="..."> dentro de description o content:encoded
+    for elem in item_el.iter():
+        if elem.tag.lower().endswith(("description", "encoded")) and elem.text:
+            m = re.search(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', elem.text, flags=re.IGNORECASE)
+            if m:
+                return unescape(m.group(1).strip())
+    return ""
+
+def _recolectar_rss_noticias(usados: set[str]) -> list[dict]:
+    candidatos = []
+    feeds = [
+        ("RockstarIntel", "https://rockstarintel.com/feed/"),
+        ("Vandal", "https://vandal.elespanol.com/xml.cgi"),
+        ("3DJuegos", "https://www.3djuegos.com/universo/rss/rss.php"),
+        ("IGN_ES", "https://es.ign.com/feed.xml"),
+        ("VidaExtra", "https://www.vidaextra.com/feedburner.xml"),
+        ("Eurogamer_ES", "https://www.eurogamer.es/feed"),
+    ]
+    kws_gta = ("gta 6", "gta6", "gta vi", "grand theft auto vi", "grand theft auto 6", "rockstar", "vice city", "leonida")
+
+    for nombre_feed, url_feed in feeds:
+        try:
+            print(f"   -> [RSS Noticias] Leyendo {nombre_feed}...")
+            resp = requests.get(url_feed, headers=HTTP_HEADERS_BUSQUEDA, timeout=14)
+            if resp.status_code != 200 or not resp.content:
+                continue
+            root = ET.fromstring(resp.content)
+            items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+            for it in items[:25]:
+                tit_el = it.find("title")
+                if tit_el is None:
+                    tit_el = it.find("{http://www.w3.org/2005/Atom}title")
+                titulo = (tit_el.text or "").strip() if tit_el is not None else ""
+                if not titulo:
+                    continue
+
+                t_low = titulo.lower()
+                es_rockstar_feed = nombre_feed == "RockstarIntel"
+                if not es_rockstar_feed and not any(k in t_low for k in kws_gta):
+                    continue
+
+                url_img = _extraer_imagen_de_item_rss(it)
+                if not _es_url_imagen_limpia(url_img):
+                    continue
+
+                pid = hashlib.md5(url_img.encode("utf-8")).hexdigest()[:10]
+                url_hash = f"url_{hashlib.md5(url_img.encode('utf-8')).hexdigest()[:12]}"
+                if pid in usados or url_hash in usados:
+                    continue
+
+                candidatos.append({
+                    "id": pid,
+                    "url_hash": url_hash,
+                    "titulo_original": titulo,
+                    "flair": f"NOTICIA {nombre_feed}",
+                    "score": 420 if es_rockstar_feed else 380,
+                    "url_img": url_img,
+                    "fuente": f"rss:{nombre_feed}",
+                })
+        except Exception as e:
+            print(f"   [Aviso RSS {nombre_feed}] {e}")
+
+    return candidatos
 
 def recolectar_candidatos_masivos(page, usados: set[str], modo_busqueda: str) -> list[dict]:
     """
-    Extrae +60 imágenes candidatas combinando:
-    1) Listados directos de Reddit (NUNCA /search? porque old.reddit oculta data-url en búsquedas)
-    2) Bing Images con selectores múltiples (a.iusc + img.mimg)
-    3) Google Images como respaldo adicional
+    Recolecta candidatos de alta señal sin scraping frágil de Bing:
+    1) Endpoints JSON públicos de Reddit (subreddits activos de GTA VI / Rockstar / gaming).
+    2) Feeds RSS confiables de noticias de videojuegos para el modo noticias/curiosidades.
+    (Conserva la firma con `page` por compatibilidad.)
     """
     candidatos = []
-
-    # 1. Listados directos de Reddit (que sí tienen div.thing con data-url)
-    urls_listados_reddit = [
-        "https://old.reddit.com/r/GTA6/hot/",
-        "https://old.reddit.com/r/GTA6/top/?sort=top&t=week",
-        "https://old.reddit.com/r/GTA6/top/?sort=top&t=month",
-        "https://old.reddit.com/r/GTA6/top/?sort=top&t=year",
-        "https://old.reddit.com/r/GrandTheftAutoVI/top/?sort=top&t=month",
-        "https://old.reddit.com/r/okbuddyalligator/top/?sort=top&t=month",
-    ]
-    for u_red in urls_listados_reddit:
-        try:
-            print(f"   -> Escaneando listado directo: {u_red} ...")
-            page.goto(u_red, wait_until="domcontentloaded", timeout=18000)
-            time.sleep(1.2)
-            items = page.evaluate("""() => {
-                const results = [];
-                document.querySelectorAll('div.thing').forEach(el => {
-                    const id = el.getAttribute('data-fullname') || el.id || '';
-                    const dataUrl = el.getAttribute('data-url') || '';
-                    const score = parseInt(el.getAttribute('data-score') || '150', 10);
-                    const titleEl = el.querySelector('a.title');
-                    const title = titleEl ? titleEl.innerText.trim() : '';
-                    const flairEl = el.querySelector('span.linkflairlabel');
-                    const flair = flairEl ? flairEl.innerText.trim() : 'GTA VI';
-                    if (id && dataUrl && title) {
-                        results.push({id, dataUrl, score, title, flair});
-                    }
-                });
-                return results;
-            }""")
-            for it in items:
-                pid = re.sub(r"[^\w]", "", it["id"].replace("t3_", ""))[:12]
-                u_img = it["dataUrl"].replace("&amp;", "&")
-                u_low = u_img.lower().split("?")[0]
-                if pid and pid not in usados and (u_low.endswith((".jpg", ".jpeg", ".png", ".webp")) or "i.redd.it/" in u_low):
-                    candidatos.append({
-                        "id": pid,
-                        "titulo_original": it["title"],
-                        "flair": it["flair"],
-                        "score": it["score"],
-                        "url_img": u_img
-                    })
-        except Exception as e:
-            print(f"   [Aviso Reddit] {e}")
-
-    # 2. Consultas en Bing Images en Español y Curiosidades de GTA 6
-    consultas = []
-    if modo_busqueda in ("todos", "memes"):
-        consultas.extend([
-            "memes de GTA 6 en español",
-            "cuando salga GTA 6 meme",
-            "esperando GTA 6 meme PS5",
-            "GTA 6 humor español Rockstar",
-        ])
+    candidatos.extend(_recolectar_reddit_json(usados, modo_busqueda))
     if modo_busqueda in ("todos", "noticias_curiosidades"):
-        consultas.extend([
-            "Grand Theft Auto VI Lucia Jason Vice City 4k",
-            "GTA 6 trailer detalles ocultos Vice City",
-            "GTA VI Rockstar Games capturas oficiales",
-            "GTA 6 NPCs Vice City realismo detalles",
-        ])
-
-    for q in consultas:
-        try:
-            url_q = f"https://www.bing.com/images/search?q={urllib.parse.quote(q)}&qft=+filterui:imagesize-large"
-            print(f"   -> Buscando lote de imágenes: '{q}'...")
-            page.goto(url_q, wait_until="domcontentloaded", timeout=18000)
-            time.sleep(1.5)
-            # Hacer scroll para cargar más resultados
-            page.evaluate("window.scrollBy(0, 1200)")
-            time.sleep(0.8)
-
-            items = page.evaluate("""() => {
-                const res = [];
-                document.querySelectorAll('a.iusc').forEach((c, idx) => {
-                    try {
-                        const m = JSON.parse(c.getAttribute('m') || '{}');
-                        if (m.murl) {
-                            res.push({
-                                url: m.murl,
-                                title: (m.t || '') + ' ' + (m.desc || ''),
-                                rank: 500 - (idx * 3)
-                            });
-                        }
-                    } catch(e) {}
-                });
-                return res;
-            }""")
-
-            for it in items:
-                u_img = it["url"]
-                pid = hashlib.md5(u_img.encode("utf-8")).hexdigest()[:10]
-                if pid in usados:
-                    continue
-                u_clean = u_img.lower().split("?")[0]
-                if not u_clean.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    continue
-                titulo_limpio = re.sub(r"\s+", " ", it["title"]).strip() or "GTA VI"
-                if any(bad in titulo_limpio.lower() for bad in ("waifu", "anime", "gtaverse", "tiktok")):
-                    continue
-                candidatos.append({
-                    "id": pid,
-                    "titulo_original": titulo_limpio,
-                    "flair": "GTA VI",
-                    "score": it["rank"],
-                    "url_img": u_img
-                })
-        except Exception as e:
-            print(f"   [Aviso Buscador] {e}")
-
+        candidatos.extend(_recolectar_rss_noticias(usados))
     return candidatos
 
 def evaluar_post_con_vision(ruta_imagen: Path, titulo_orig: str, modo_busqueda: str) -> dict | None:
@@ -386,16 +510,25 @@ def evaluar_post_con_vision(ruta_imagen: Path, titulo_orig: str, modo_busqueda: 
     - 'parrafo_cierre_hype': Empieza con '#Rockstar está apostando por...' y termina con '¡UNA COMPLETA LOCURA!'.
     """
 
+    global _ULTIMO_MODELO_VISION_OK
     if not client:
         return None
 
     try:
         with open(ruta_imagen, "rb") as f:
             bytes_img = f.read()
-        mime = "image/png" if ruta_imagen.suffix.lower() == ".png" else "image/jpeg"
+        ext_low = ruta_imagen.suffix.lower()
+        mime = "image/png" if ext_low == ".png" else ("image/webp" if ext_low == ".webp" else "image/jpeg")
         parte_img = types.Part.from_bytes(data=bytes_img, mime_type=mime)
 
-        for modelo in MODELOS_VISION:
+        orden_modelos = []
+        if _ULTIMO_MODELO_VISION_OK and _ULTIMO_MODELO_VISION_OK not in _MODELOS_VISION_NO_DISPONIBLES:
+            orden_modelos.append(_ULTIMO_MODELO_VISION_OK)
+        for m in MODELOS_VISION:
+            if m not in _MODELOS_VISION_NO_DISPONIBLES and m not in orden_modelos:
+                orden_modelos.append(m)
+
+        for modelo in orden_modelos:
             try:
                 resp = client.models.generate_content(
                     model=modelo,
@@ -407,6 +540,7 @@ def evaluar_post_con_vision(ruta_imagen: Path, titulo_orig: str, modo_busqueda: 
                     ),
                 )
                 if resp and resp.text:
+                    _ULTIMO_MODELO_VISION_OK = modelo
                     datos = json.loads(resp.text)
                     datos["hashtags"] = normalizar_hashtags_post(datos.get("hashtags", ""))
                     t_grito = datos.get("titular_grito", "").strip().upper()
@@ -415,17 +549,25 @@ def evaluar_post_con_vision(ruta_imagen: Path, titulo_orig: str, modo_busqueda: 
                     datos["titular_grito"] = t_grito
                     return datos
             except Exception as e:
-                if "404" in str(e):
+                if "404" in str(e) or "NOT_FOUND" in str(e):
+                    _MODELOS_VISION_NO_DISPONIBLES.add(modelo)
+                    if _ULTIMO_MODELO_VISION_OK == modelo:
+                        _ULTIMO_MODELO_VISION_OK = None
                     continue
-                time.sleep(1.5)
+                time.sleep(1.2)
     except Exception as e:
         print(f"   [Aviso Vision] {e}")
 
     return None
 
 def obtener_dimensiones_imagen(ruta_img: Path) -> tuple[int, int]:
+    try:
+        with Image.open(ruta_img) as im:
+            return im.size
+    except Exception:
+        pass
     cmd = [FFMPEG_EXE, "-i", str(ruta_img.resolve())]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore")
     m = re.search(r"Stream #0.*Video:.* (\d{2,5})x(\d{2,5})", res.stderr)
     if m:
         return int(m.group(1)), int(m.group(2))
@@ -612,127 +754,142 @@ def reestampar_post_existente(post_id: str, nuevo_texto_blanco: str, nuevo_capti
 def generar_tanda_memes_noticias_curiosidades(cantidad_deseada: int = 10, modo_busqueda: str = "todos") -> list[dict]:
     preparar_directorios_posts()
     usados = cargar_historial_posts()
-    candidatos = []
 
-    print(f"-> [Motor Masivo v3] Buscando {cantidad_deseada} posts de GTA 6 ({modo_busqueda})...")
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=False,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--window-position=-2000,0",
-                "--window-size=1280,800"
-            ]
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 800}
-        )
-        page = context.new_page()
+    print(f"-> [Motor Curado v4] Buscando {cantidad_deseada} posts de GTA 6 ({modo_busqueda}) vía Reddit JSON + RSS...")
+    candidatos = recolectar_candidatos_masivos(None, usados, modo_busqueda)
 
-        candidatos.extend(recolectar_candidatos_masivos(page, usados, modo_busqueda))
+    if len(candidatos) < cantidad_deseada:
+        print("   -> [Auto-Reset Historial] Pocos candidatos nuevos; limpiando historial previo para traer contenido fresco...")
+        limpiar_historial_busqueda_memes()
+        usados = set()
+        candidatos = recolectar_candidatos_masivos(None, usados, modo_busqueda)
 
-        # Si el historial ya bloqueó casi todo, limpiarlo automáticamente para no quedarse en 0
-        if len(candidatos) < cantidad_deseada:
-            print("   -> [Auto-Reset Historial] Limpiando historial de descartes previos para traer candidatos frescos...")
-            limpiar_historial_busqueda_memes()
-            usados = set()
-            candidatos.extend(recolectar_candidatos_masivos(page, usados, modo_busqueda))
+    vistos = set()
+    unicos = []
+    for c in sorted(candidatos, key=lambda x: x["score"], reverse=True):
+        clave_u = c.get("url_hash") or c["id"]
+        if c["id"] not in vistos and clave_u not in vistos:
+            vistos.add(c["id"])
+            vistos.add(clave_u)
+            unicos.append(c)
 
-        vistos = set()
-        unicos = []
-        for c in sorted(candidatos, key=lambda x: x["score"], reverse=True):
-            if c["id"] not in vistos:
-                vistos.add(c["id"])
-                unicos.append(c)
+    print(f"-> ¡{len(unicos)} candidatos de alta señal encontrados! Filtrando calidad y curando hasta {cantidad_deseada}...")
 
-        print(f"-> ¡{len(unicos)} candidatos encontrados! Evaluando y redactando hasta completar {cantidad_deseada}...")
+    aprobados = []
+    hashes_sesion = set()
+    for cand in unicos:
+        if len(aprobados) >= cantidad_deseada:
+            break
 
-        aprobados = []
-        for cand in unicos:
-            if len(aprobados) >= cantidad_deseada:
-                break
+        pid = cand["id"]
+        url_limpia = cand["url_img"].split("?")[0]
+        ext = Path(url_limpia).suffix.lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+        ruta_raw = TEMP_IMG_DIR / f"raw_{pid}{ext}"
 
-            pid = cand["id"]
-            url_limpia = cand["url_img"].split("?")[0]
-            ext = Path(url_limpia).suffix.lower()
-            if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-                ext = ".jpg"
-            ruta_raw = TEMP_IMG_DIR / f"raw_{pid}{ext}"
-
-            try:
-                img_resp = context.request.get(
-                    cand["url_img"],
-                    headers={"Referer": "https://www.google.com/"},
-                    timeout=15000
-                )
-                ctype = img_resp.headers.get("content-type", "").lower()
-                if img_resp.status != 200 or "image" not in ctype:
-                    continue
-                with open(ruta_raw, "wb") as f_out:
-                    f_out.write(img_resp.body())
-                if not ruta_raw.exists() or ruta_raw.stat().st_size < 12000:
-                    continue
-            except Exception:
-                continue
-
-            evaluacion = evaluar_post_con_vision(ruta_raw, cand["titulo_original"], modo_busqueda)
-            if not evaluacion:
-                continue
-
-            if not evaluacion.get("es_valido", False):
-                print(f"   [Descartado por Filtro] #{pid}")
-                continue
-
-            # Solo guardamos en el historial los que SÍ se aprobaron para no quemar candidatos
-            guardar_en_historial_posts(pid)
-
-            cat = evaluacion.get("categoria", "CURIOSIDAD").upper()
-            c_top = int(evaluacion.get("crop_top_pct", 0))
-            c_bot = int(evaluacion.get("crop_bottom_pct", 0))
-
-            titular_grito = evaluacion.get("titular_grito", "").strip()
-            p_explicacion = evaluacion.get("parrafo_explicacion", "").strip()
-            p_hype = evaluacion.get("parrafo_cierre_hype", "").strip()
-            tags_post = evaluacion.get("hashtags", "").strip()
-
-            caption_estructurado = (
-                f"{titular_grito}\n\n"
-                f"{p_explicacion}\n\n"
-                f"{p_hype}\n\n"
-                f"{tags_post}"
-            ).strip()
-
-            # Sin rectángulo blanco automático al descargar (poner_blanco=False)
-            ruta_final_jpg = renderizar_imagen_con_cabezal_blanco(
-                ruta_raw=ruta_raw,
-                texto_blanco="",
-                poner_blanco=False,
-                c_top=c_top,
-                c_bot=c_bot,
-                c_left=0,
-                c_right=0,
-                post_id=pid
+        try:
+            img_resp = requests.get(
+                cand["url_img"],
+                headers={"User-Agent": HTTP_HEADERS_BUSQUEDA["User-Agent"], "Referer": "https://www.reddit.com/"},
+                timeout=15
             )
+            ctype = img_resp.headers.get("content-type", "").lower()
+            if img_resp.status_code != 200 or "image" not in ctype:
+                continue
+            contenido_bytes = img_resp.content
+            md5_img = f"md5_{hashlib.md5(contenido_bytes).hexdigest()[:14]}"
+            if md5_img in usados or md5_img in hashes_sesion:
+                continue
+            with open(ruta_raw, "wb") as f_out:
+                f_out.write(contenido_bytes)
+        except Exception:
+            continue
 
-            aprobados.append({
-                "id": pid,
-                "categoria": cat,
-                "titulo_imagen": "",
-                "caption_completo": caption_estructurado,
-                "ruta_raw": str(ruta_raw.resolve()),
-                "ruta_jpg": str(ruta_final_jpg.resolve()),
-                "crop_top_pct": c_top,
-                "crop_bottom_pct": c_bot,
-                "crop_left_pct": 0,
-                "crop_right_pct": 0,
-                "score_reddit": 92,
-                "fecha_creacion": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "publicado": False
-            })
-            print(f"   [+{len(aprobados)}/{cantidad_deseada} {cat} LISTO] {titular_grito} -> {ruta_final_jpg.name}")
+        ok_calidad, motivo_cal, dims, dhash = _validar_calidad_imagen_local(ruta_raw)
+        if not ok_calidad:
+            print(f"   [Descartado Calidad] #{pid}: {motivo_cal}")
+            try:
+                os.remove(ruta_raw)
+            except OSError:
+                pass
+            continue
 
-        browser.close()
+        if dhash in usados or dhash in hashes_sesion:
+            print(f"   [Descartado Duplicado Visual] #{pid}")
+            try:
+                os.remove(ruta_raw)
+            except OSError:
+                pass
+            continue
+
+        evaluacion = evaluar_post_con_vision(ruta_raw, cand["titulo_original"], modo_busqueda)
+        if not evaluacion:
+            try:
+                os.remove(ruta_raw)
+            except OSError:
+                pass
+            continue
+
+        if not evaluacion.get("es_valido", False):
+            print(f"   [Descartado por Curación IA] #{pid}")
+            try:
+                os.remove(ruta_raw)
+            except OSError:
+                pass
+            continue
+
+        guardar_en_historial_posts(pid)
+        if cand.get("url_hash"):
+            guardar_en_historial_posts(cand["url_hash"])
+        guardar_en_historial_posts(md5_img)
+        guardar_en_historial_posts(dhash)
+        hashes_sesion.add(md5_img)
+        hashes_sesion.add(dhash)
+
+        cat = evaluacion.get("categoria", "CURIOSIDAD").upper()
+        c_top = int(evaluacion.get("crop_top_pct", 0))
+        c_bot = int(evaluacion.get("crop_bottom_pct", 0))
+
+        titular_grito = evaluacion.get("titular_grito", "").strip()
+        p_explicacion = evaluacion.get("parrafo_explicacion", "").strip()
+        p_hype = evaluacion.get("parrafo_cierre_hype", "").strip()
+        tags_post = normalizar_hashtags_post(evaluacion.get("hashtags", "").strip())
+
+        caption_estructurado = (
+            f"{titular_grito}\n\n"
+            f"{p_explicacion}\n\n"
+            f"{p_hype}\n\n"
+            f"{tags_post}"
+        ).strip()
+
+        ruta_final_jpg = renderizar_imagen_con_cabezal_blanco(
+            ruta_raw=ruta_raw,
+            texto_blanco="",
+            poner_blanco=False,
+            c_top=c_top,
+            c_bot=c_bot,
+            c_left=0,
+            c_right=0,
+            post_id=pid
+        )
+
+        aprobados.append({
+            "id": pid,
+            "categoria": cat,
+            "titulo_imagen": "",
+            "caption_completo": caption_estructurado,
+            "ruta_raw": str(ruta_raw.resolve()),
+            "ruta_jpg": str(ruta_final_jpg.resolve()),
+            "crop_top_pct": c_top,
+            "crop_bottom_pct": c_bot,
+            "crop_left_pct": 0,
+            "crop_right_pct": 0,
+            "score_reddit": int(cand.get("score") or 92),
+            "fecha_creacion": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "publicado": False
+        })
+        print(f"   [+{len(aprobados)}/{cantidad_deseada} {cat} LISTO ({dims[0]}x{dims[1]})] {titular_grito} -> {ruta_final_jpg.name}")
 
     existentes = []
     if BANDEJA_POSTS_FILE.exists():
@@ -750,65 +907,38 @@ def generar_tanda_memes_noticias_curiosidades(cantidad_deseada: int = 10, modo_b
 
 def insertar_texto_en_compositor_meta(page, caption_completo: str) -> bool:
     """
-    Localiza exactamente la etiqueta 'Text' en Post details, hace clic en el centro
-    del área blanca editable y escribe el texto completo con saltos de línea reales.
+    Localiza el editor Lexical/contenteditable de Meta Business Suite, escribe el texto
+    preservando saltos de línea y VERIFICA en el DOM que quedó escrito antes de devolver True.
     """
-    texto_limpio = caption_completo.strip()
-    if not texto_limpio:
-        return False
+    selectores_meta = [
+        'div[contenteditable="true"][data-lexical-editor="true"]',
+        'div[role="textbox"][contenteditable="true"]',
+        'div[aria-label*="text" i][contenteditable="true"]',
+        'div[aria-label*="texto" i][contenteditable="true"]',
+    ]
+    return escribir_texto_robusto(
+        page=page,
+        locator_o_candidatos=selectores_meta,
+        texto=caption_completo,
+        nombre_campo="caption_meta_imagen",
+        esperar_ms=12000,
+    )
 
-    try:
-        # 1. Buscar la etiqueta 'Text' o 'Post details' y hacer clic justo debajo de ella
-        lbl_text = page.get_by_text("Text", exact=True).or_(
-            page.get_by_text("Texto", exact=True)
-        ).first
-
-        caja_encontrada = False
-        if lbl_text.count() > 0 and lbl_text.is_visible():
-            box_lbl = lbl_text.bounding_box()
-            if box_lbl:
-                # Hacer clic 45px debajo de la palabra 'Text' (pleno centro de la caja blanca)
-                page.mouse.click(box_lbl["x"] + 60, box_lbl["y"] + 50)
-                time.sleep(0.5)
-                caja_encontrada = True
-
-        if not caja_encontrada:
-            cajas = page.locator('div[role="textbox"][contenteditable="true"]')
-            for i in range(cajas.count()):
-                c = cajas.nth(i)
-                if c.is_visible():
-                    b = c.bounding_box()
-                    if b and b["height"] >= 40 and b["y"] > 200:
-                        page.mouse.click(b["x"] + 50, b["y"] + 30)
-                        time.sleep(0.5)
-                        caja_encontrada = True
-                        break
-
-        # 2. Limpiar por si había algo y escribir línea por línea con teclado nativo
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Backspace")
-        time.sleep(0.2)
-
-        lineas = texto_limpio.split("\n")
-        for idx, linea in enumerate(lineas):
-            if idx > 0:
-                page.keyboard.press("Shift+Enter")
-            if linea.strip():
-                page.keyboard.insert_text(linea)
-        page.keyboard.insert_text(" ")
-        time.sleep(0.8)
-        print("   -> ¡Texto escrito correctamente en el cuadro 'Text' de Meta!")
-        return True
-    except Exception as e:
-        print(f"   [Aviso escritura Meta] {e}")
-        return False 
-
-def publicar_imagen_meta(ruta_jpg: str, caption_completo: str, cerrar_al_terminar: bool = False) -> bool:
+def publicar_imagen_meta(
+    ruta_jpg: str,
+    caption_completo: str,
+    cerrar_al_terminar: bool = False,
+    dry_run: bool = False
+) -> bool:
     preparar_perfil_navegador_memes()
     img_abs = str(Path(ruta_jpg).resolve())
     if not Path(img_abs).exists():
-        print(f"ERROR: No existe la imagen {img_abs}")
+        registrar_log_programador(f"[Memes Img] ERROR: No existe la imagen {img_abs}")
         quitar_meme_de_cola_programada(img_abs)
+        return False
+
+    if not (caption_completo or "").strip():
+        registrar_log_programador(f"[Memes Img] ABORTADO: Caption vacío para {Path(img_abs).name}. Nunca se publica sin descripción.")
         return False
 
     exito = False
@@ -820,11 +950,13 @@ def publicar_imagen_meta(ruta_jpg: str, caption_completo: str, cerrar_al_termina
             no_viewport=True
         )
         page = context.pages[0] if context.pages else context.new_page()
-        print("-> [Publicador Memes] Abriendo compositor de fotos en Meta Business Suite (FB + IG)...")
+        registrar_log_programador(f"[Memes Img] Abriendo compositor de fotos en Meta Business Suite ({Path(img_abs).name})...")
         page.goto("https://business.facebook.com/latest/composer", wait_until="domcontentloaded")
 
         try:
-            time.sleep(6)
+            time.sleep(5)
+            cerrar_popups_intrusivos(page)
+
             inputs_f = page.locator('input[type="file"]')
             if inputs_f.count() > 0:
                 inputs_f.first.set_input_files(img_abs, timeout=12000)
@@ -840,13 +972,23 @@ def publicar_imagen_meta(ruta_jpg: str, caption_completo: str, cerrar_al_termina
                 fc = fc_info.value
                 fc.set_files(img_abs)
 
-            print("   -> Imagen cargada. Esperando previsualización (5s)...")
-            time.sleep(5)
+            registrar_log_programador("   -> Esperando a que Meta procese la imagen antes de escribir la descripción...")
+            esperar_carga_media_meta(page, es_video=False, timeout_seg=35)
 
-            insertar_texto_en_compositor_meta(page, caption_completo)
-            time.sleep(2)
+            ok_texto = insertar_texto_en_compositor_meta(page, caption_completo)
+            if not ok_texto:
+                registrar_log_programador(
+                    f"[Memes Img] ABORTADO '{Path(img_abs).name}': no se pudo verificar la descripción en Meta."
+                )
+                return False
 
-            print("   -> Buscando botón azul 'Publish' / 'Publicar'...")
+            time.sleep(1.5)
+            if dry_run:
+                guardar_captura_debug(page, f"dryrun_meme_img_{Path(img_abs).stem}", "Dry-run OK antes de pulsar Publish")
+                registrar_log_programador("[Memes Img DRY-RUN] Captura guardada sin publicar.")
+                return True
+
+            registrar_log_programador("   -> Buscando botón azul 'Publish' / 'Publicar'...")
             for _ in range(20):
                 btn_pub = (
                     page.get_by_role("button", name="Publish", exact=True)
@@ -860,14 +1002,17 @@ def publicar_imagen_meta(ruta_jpg: str, caption_completo: str, cerrar_al_termina
                     btn_pub.scroll_into_view_if_needed()
                     time.sleep(0.5)
                     btn_pub.click(force=True)
-                    print("   [¡ÉXITO MEME/NOTICIA!] Clic en 'Publish' realizado. Esperando 10s para confirmar subida...")
+                    registrar_log_programador("   [¡ÉXITO MEME/NOTICIA!] Clic en 'Publish' realizado. Esperando confirmación...")
                     exito = True
                     time.sleep(10)
                     break
                 time.sleep(2)
 
+            if not exito:
+                guardar_captura_debug(page, f"meta_sin_boton_pub_{Path(img_abs).stem}", "Botón Publish no habilitado tras 40s")
+
         except Exception as e:
-            print(f"   [Aviso Publicador Imagen] {e}")
+            guardar_captura_debug(page, f"error_meme_img_{Path(img_abs).stem}", f"Excepción subiendo imagen: {e}")
 
         if exito:
             registrar_meme_publicado({
@@ -983,11 +1128,13 @@ def ejecutar_lote_imagenes(archivo_cola_json: str = ""):
         limpiar_pid_memes()
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "subir_img":
-        publicar_imagen_meta(sys.argv[2], sys.argv[3], cerrar_al_terminar=False)
-    elif len(sys.argv) >= 2 and sys.argv[1] == "lote_img":
-        ejecutar_lote_imagenes(sys.argv[2] if len(sys.argv) > 2 else "")
+    es_dry = "--dry-run" in sys.argv
+    args_limpios = [a for a in sys.argv[1:] if a != "--dry-run"]
+    if len(args_limpios) >= 3 and args_limpios[0] == "subir_img":
+        publicar_imagen_meta(args_limpios[1], args_limpios[2], cerrar_al_terminar=es_dry, dry_run=es_dry)
+    elif len(args_limpios) >= 1 and args_limpios[0] == "lote_img":
+        ejecutar_lote_imagenes(args_limpios[1] if len(args_limpios) > 1 else "")
     else:
-        cant = int(sys.argv[1]) if len(sys.argv[1:]) > 0 else 10
-        modo = sys.argv[2] if len(sys.argv[2:]) > 0 else "todos"
+        cant = int(args_limpios[0]) if len(args_limpios) > 0 else 10
+        modo = args_limpios[1] if len(args_limpios) > 1 else "todos"
         generar_tanda_memes_noticias_curiosidades(cantidad_deseada=cant, modo_busqueda=modo)
