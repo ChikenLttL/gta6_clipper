@@ -1,0 +1,70 @@
+# Credenciales, claves y sesiones
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+cookies.txt
+*cookies*.txt
+*session*
+*storage_state*
+
+# Perfiles de navegador Playwright (sesiones/cookies y caché)
+perfil_redes_bot/
+perfil_memes_bot/
+perfil_vmemes_bot/
+perfil_programador_nativo/
+perfil_bot/
+browser_profile/
+user_data/
+
+# Datos de ejecución, colas, historiales y transcripciones
+data/
+
+# Archivos temporales
+temp_audio/
+temp_video/
+temp_img/
+temp_vmemes/
+
+# Salidas de medios generadas
+clips_listos/
+posts_imagenes_listos/
+memes_video_listos/
+
+# Medios, subtítulos, bloqueos, logs y notas internas
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.m4a
+*.ass
+*.pid
+*.log
+*.lock
+CONTEXTO_ANTIGRAVITY.md
+
+# Python y entorno
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# IDE y sistema operativo
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Assets de marca y memes locales
+memes/
+watermark.png
+logo_base.png
+icono.png
+chikenclips.ico
+
+# Archivos legado / copias locales
+modulo1_ingesta2.py
+modulo6_publicador_memes.py
+respaldo.py
