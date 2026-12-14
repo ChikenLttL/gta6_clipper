@@ -5,6 +5,7 @@ import time
 import json
 import glob
 import ctypes
+import random
 import importlib
 import subprocess
 from datetime import datetime, timedelta
@@ -54,6 +55,11 @@ from modulo6_memes_video import (
     PUBLICADOS_VMEMES_FILE,
     PID_VMEMES_FILE,
     VID_MEMES_OUT_DIR,
+)
+from modulo8_tiktok_studio import (
+    COLA_TIKTOK_FILE,
+    PROGRAMADOS_TIKTOK_FILE,
+    ESTADO_TIKTOK_FILE,
 )
 
 ESTADO_COLA_FILE = OUTPUT_DIR / "estado_cola.json"
@@ -494,6 +500,136 @@ def eliminar_vmemes_permanentemente(lista_ids_borrar: list[str]):
             nuevos_bandeja.append(item)
     guardar_json_seguro(BANDEJA_VMEMES_FILE, nuevos_bandeja)
 
+HORAS_15_MIN = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
+
+def calcular_siguiente_horario_auto(
+    cola_actual: list,
+    min_minutos: int,
+    max_minutos: int,
+    historial_programados=None,
+    multiplo_min: int = 5
+) -> datetime:
+    """
+    Calcula el siguiente horario automático encadenado:
+    - Toma la hora_programada futura más tardía combinando cola_actual + historial_programados
+      (solo registros con hora_programada > datetime.now(); si no hay ninguno, parte de ahora).
+    - Suma un intervalo aleatorio entre min_minutos y max_minutos.
+    - Garantiza al menos +25 min desde ahora y redondea hacia arriba al múltiplo de multiplo_min (5 min).
+    """
+    ahora = datetime.now()
+    base = ahora
+
+    registros = list(cola_actual or [])
+    if isinstance(historial_programados, dict):
+        registros.extend(historial_programados.values())
+    elif isinstance(historial_programados, (list, tuple, set)):
+        registros.extend(historial_programados)
+
+    for item in registros:
+        if not isinstance(item, dict):
+            continue
+        hp = str(item.get("hora_programada", "") or "").strip()
+        if not hp:
+            continue
+        try:
+            dt_it = datetime.strptime(hp, "%Y-%m-%d %H:%M:%S")
+            if dt_it > ahora and dt_it > base:
+                base = dt_it
+        except Exception:
+            continue
+
+    salto = random.randint(int(min_minutos), int(max_minutos))
+    candidato = base + timedelta(minutes=salto)
+    minimo_seguro = ahora + timedelta(minutes=25)
+    if candidato < minimo_seguro:
+        candidato = minimo_seguro
+
+    if multiplo_min > 1:
+        resto = candidato.minute % multiplo_min
+        if resto != 0:
+            candidato = candidato + timedelta(minutes=(multiplo_min - resto))
+
+    return candidato.replace(second=0, microsecond=0)
+
+def render_selector_fecha_hora_tarjeta(
+    key_prefix: str,
+    modo: str = "disponible",
+    dt_inicial: datetime | None = None,
+    texto_auto: str = "⏱️ Auto: +1h a 2h tras el último en cola",
+    max_dias: int = 28
+) -> tuple[bool, datetime | None, str]:
+    """
+    Widget reutilizable por tarjeta:
+    - En modo 'disponible': checkbox '📅 Fijar fecha/hora manual' (False por defecto).
+      Si es False muestra texto_auto y devuelve (False, None, "").
+      Si es True despliega Fecha + Desplegable 15 min + Hora exacta opcional (HH:MM).
+    - En modo 'cola': despliega directamente los 3 controles precargados con dt_inicial.
+    """
+    hoy = datetime.now().date()
+    max_fecha = hoy + timedelta(days=max_dias)
+
+    if modo == "disponible":
+        usar_manual = st.checkbox("📅 Fijar fecha/hora manual", value=False, key=f"{key_prefix}_chk_man")
+        if not usar_manual:
+            st.caption(texto_auto)
+            return False, None, ""
+        dt_ref = dt_inicial or (datetime.now() + timedelta(minutes=35))
+        resto = dt_ref.minute % 15
+        if resto != 0:
+            dt_ref = dt_ref + timedelta(minutes=(15 - resto))
+        dt_ref = dt_ref.replace(second=0, microsecond=0)
+        slot_def = dt_ref.strftime("%H:%M")
+        idx_slot = HORAS_15_MIN.index(slot_def) if slot_def in HORAS_15_MIN else 0
+        manual_def = ""
+        fecha_def = max(hoy, min(max_fecha, dt_ref.date()))
+    else:
+        usar_manual = True
+        dt_ref = dt_inicial or (datetime.now() + timedelta(minutes=35))
+        slot_act = dt_ref.strftime("%H:%M")
+        idx_slot = HORAS_15_MIN.index(slot_act) if slot_act in HORAS_15_MIN else 0
+        manual_def = "" if slot_act in HORAS_15_MIN else slot_act
+        fecha_def = max(hoy, min(max_fecha, dt_ref.date()))
+
+    cf1, cf2 = st.columns(2)
+    with cf1:
+        fecha_sel = st.date_input(
+            "📅 Fecha:",
+            value=fecha_def,
+            min_value=hoy,
+            max_value=max_fecha,
+            key=f"{key_prefix}_fecha"
+        )
+    with cf2:
+        slot_sel = st.selectbox(
+            "🕒 Hora (cada 15 min):",
+            options=HORAS_15_MIN,
+            index=idx_slot,
+            key=f"{key_prefix}_slot"
+        )
+
+    hora_txt_man = st.text_input(
+        "⌨️ O escribe hora exacta (HH:MM):",
+        value=manual_def,
+        placeholder="Opcional ej. 14:20",
+        key=f"{key_prefix}_hman"
+    )
+
+    hora_elegida = (hora_txt_man or "").strip() or slot_sel
+    m_h = re.match(r"^(\d{1,2}):(\d{2})$", hora_elegida)
+    if not m_h:
+        return True, None, "Formato de hora inválido. Usa HH:MM (ej. 14:20)."
+    hh, mm = int(m_h.group(1)), int(m_h.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return True, None, "Hora fuera de rango (00:00 a 23:59)."
+
+    dt_obj = datetime(fecha_sel.year, fecha_sel.month, fecha_sel.day, hh, mm, 0)
+    ahora_v = datetime.now()
+    if dt_obj < ahora_v + timedelta(minutes=20):
+        return True, None, "La hora debe estar al menos 20 minutos en el futuro."
+    if dt_obj > ahora_v + timedelta(days=max_dias):
+        return True, None, f"La fecha supera el límite máximo de {max_dias} días."
+    return True, dt_obj, ""
+
 def calcular_fechas_de_subida(
     modo_prog: str,
     fecha_inicio_str: str,
@@ -570,19 +706,35 @@ def agregar_clips_a_cola_persistente(
         if str(Path(c["ruta_mp4"]).resolve()) not in rutas_previas
     ]
 
-    fechas_nuevas = calcular_fechas_de_subida(
-        modo_clave,
-        fecha_str,
-        intervalo_minutos,
-        lista_horas,
-        len(clips_realmente_nuevos),
-        horas_ya_ocupadas=horas_ocupadas
-    )
-
-    for item_c, f_asignada in zip(clips_realmente_nuevos, fechas_nuevas):
-        item_c["hora_programada"] = f_asignada
-        item_c["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_c.get("titulo_yt_fb", ""))
-        clips_previos.append(item_c)
+    if modo_clave == "auto_aleatorio":
+        for item_c in clips_realmente_nuevos:
+            if not item_c.get("hora_programada"):
+                dt_auto = calcular_siguiente_horario_auto(
+                    clips_previos,
+                    min_minutos=60,
+                    max_minutos=120,
+                    historial_programados=publicados_dict,
+                    multiplo_min=5
+                )
+                item_c["hora_programada"] = dt_auto.strftime("%Y-%m-%d %H:%M:%S")
+            item_c["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_c.get("titulo_yt_fb", ""))
+            clips_previos.append(item_c)
+    else:
+        sin_hora = [c for c in clips_realmente_nuevos if not c.get("hora_programada")]
+        fechas_nuevas = calcular_fechas_de_subida(
+            modo_clave,
+            fecha_str,
+            intervalo_minutos,
+            lista_horas,
+            len(sin_hora),
+            horas_ya_ocupadas=horas_ocupadas
+        )
+        it_fechas = iter(fechas_nuevas)
+        for item_c in clips_realmente_nuevos:
+            if not item_c.get("hora_programada"):
+                item_c["hora_programada"] = next(it_fechas)
+            item_c["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_c.get("titulo_yt_fb", ""))
+            clips_previos.append(item_c)
 
     clips_previos.sort(key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59"))
 
@@ -619,19 +771,35 @@ def agregar_memes_a_cola_persistente(
         if str(Path(m["ruta_jpg"]).resolve()) not in rutas_previas
     ]
 
-    fechas_nuevas = calcular_fechas_de_subida(
-        modo_clave,
-        fecha_str,
-        intervalo_minutos,
-        lista_horas,
-        len(memes_realmente_nuevos),
-        horas_ya_ocupadas=horas_ocupadas
-    )
-
-    for item_m, f_asignada in zip(memes_realmente_nuevos, fechas_nuevas):
-        item_m["hora_programada"] = f_asignada
-        item_m["caption_completo"] = reparar_hashtags_en_titulo_completo(item_m.get("caption_completo", ""))
-        memes_previos.append(item_m)
+    if modo_clave == "auto_aleatorio":
+        for item_m in memes_realmente_nuevos:
+            if not item_m.get("hora_programada"):
+                dt_auto = calcular_siguiente_horario_auto(
+                    memes_previos,
+                    min_minutos=60,
+                    max_minutos=120,
+                    historial_programados=publicados_m_dict,
+                    multiplo_min=5
+                )
+                item_m["hora_programada"] = dt_auto.strftime("%Y-%m-%d %H:%M:%S")
+            item_m["caption_completo"] = reparar_hashtags_en_titulo_completo(item_m.get("caption_completo", ""))
+            memes_previos.append(item_m)
+    else:
+        sin_hora = [m for m in memes_realmente_nuevos if not m.get("hora_programada")]
+        fechas_nuevas = calcular_fechas_de_subida(
+            modo_clave,
+            fecha_str,
+            intervalo_minutos,
+            lista_horas,
+            len(sin_hora),
+            horas_ya_ocupadas=horas_ocupadas
+        )
+        it_fechas = iter(fechas_nuevas)
+        for item_m in memes_realmente_nuevos:
+            if not item_m.get("hora_programada"):
+                item_m["hora_programada"] = next(it_fechas)
+            item_m["caption_completo"] = reparar_hashtags_en_titulo_completo(item_m.get("caption_completo", ""))
+            memes_previos.append(item_m)
 
     memes_previos.sort(key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59"))
 
@@ -667,19 +835,35 @@ def agregar_vmemes_a_cola_persistente(
         if str(Path(v["ruta_mp4"]).resolve()) not in rutas_previas
     ]
 
-    fechas_nuevas = calcular_fechas_de_subida(
-        modo_clave,
-        fecha_str,
-        intervalo_minutos,
-        lista_horas,
-        len(vm_realmente_nuevos),
-        horas_ya_ocupadas=horas_ocupadas
-    )
-
-    for item_v, f_asignada in zip(vm_realmente_nuevos, fechas_nuevas):
-        item_v["hora_programada"] = f_asignada
-        item_v["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_v.get("titulo_yt_fb", ""))
-        vm_previos.append(item_v)
+    if modo_clave == "auto_aleatorio":
+        for item_v in vm_realmente_nuevos:
+            if not item_v.get("hora_programada"):
+                dt_auto = calcular_siguiente_horario_auto(
+                    vm_previos,
+                    min_minutos=60,
+                    max_minutos=120,
+                    historial_programados=publicados_vm_dict,
+                    multiplo_min=5
+                )
+                item_v["hora_programada"] = dt_auto.strftime("%Y-%m-%d %H:%M:%S")
+            item_v["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_v.get("titulo_yt_fb", ""))
+            vm_previos.append(item_v)
+    else:
+        sin_hora = [v for v in vm_realmente_nuevos if not v.get("hora_programada")]
+        fechas_nuevas = calcular_fechas_de_subida(
+            modo_clave,
+            fecha_str,
+            intervalo_minutos,
+            lista_horas,
+            len(sin_hora),
+            horas_ya_ocupadas=horas_ocupadas
+        )
+        it_fechas = iter(fechas_nuevas)
+        for item_v in vm_realmente_nuevos:
+            if not item_v.get("hora_programada"):
+                item_v["hora_programada"] = next(it_fechas)
+            item_v["titulo_yt_fb"] = reparar_hashtags_en_titulo_completo(item_v.get("titulo_yt_fb", ""))
+            vm_previos.append(item_v)
 
     vm_previos.sort(key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59"))
 
@@ -1718,7 +1902,7 @@ st.caption(
     f"🎥 Memes Video: **{len(bandeja_vmemes_pendientes)}** pend ({len(lista_vmemes_programados)} cola)"
 )
 
-tab_nuevos, tab_pendientes, tab_programados, tab_propio, tab_subidos, tab_metricas, tab_memes, tab_vmemes = st.tabs([
+tab_nuevos, tab_pendientes, tab_programados, tab_propio, tab_subidos, tab_metricas, tab_memes, tab_vmemes, tab_tiktok = st.tabs([
     "🔥 1. Recién Generados",
     "⏳ 2. Pendientes por Subir",
     "📅 3. En Cola / Programados",
@@ -1726,7 +1910,8 @@ tab_nuevos, tab_pendientes, tab_programados, tab_propio, tab_subidos, tab_metric
     "✅ 5. Ya Publicados",
     "📊 6. Métricas de Redes",
     "🖼️ 7. Memes & Noticias (Imagen)",
-    "🎥 8. Memes en Video (Sin Edición)"
+    "🎥 8. Memes en Video (Sin Edición)",
+    "🎵 9. TikTok Studio"
 ])
 
 with tab_nuevos:
@@ -1791,6 +1976,7 @@ with tab_pendientes:
                 tipo_prog = st.radio(
                     "Modo de publicación:",
                     options=[
+                        "🎲 Auto-espaciado aleatorio (1h–2h)",
                         "📅 Horarios Fijos del Reloj",
                         "⏱️ Por Intervalos"
                     ]
@@ -1808,7 +1994,11 @@ with tab_pendientes:
 
             with c_m2:
                 hora_actual_str = datetime.now().strftime("%H:%M")
-                if "Horarios Fijos" in tipo_prog:
+                if "Auto-espaciado" in tipo_prog:
+                    horarios_str = ""
+                    intervalo_minutos = 90
+                    st.info("🎲 **Modo automático activo:** cada clip sin fecha manual se encadena aleatoriamente **+1h a +2h** tras el último en cola (múltiplos de 5 min).")
+                elif "Horarios Fijos" in tipo_prog:
                     horarios_str = st.text_input(
                         f"Horas del reloj — 🕒 Hora actual: {hora_actual_str}",
                         value=cfg_mem.get("horarios_str", "08:00, 12:15, 12:45, 16:00, 20:00, 20:30")
@@ -1903,14 +2093,46 @@ with tab_pendientes:
                     st.video(clip["ruta_mp4"])
                     t_yt_edit = st.text_input("Título YT / IG / FB:", value=clip["titulo_yt_fb"], key=key_pend_t)
 
+                    usa_man_c, dt_man_c, err_man_c = render_selector_fecha_hora_tarjeta(
+                        key_prefix=f"pend_fh_{uid}",
+                        modo="disponible",
+                        texto_auto="⏱️ Auto: +1h a 2h tras el último en cola",
+                        max_dias=28
+                    )
+                    if st.button("➕ Enviar a Cola (YT/Meta)", key=f"pend_send1_{uid}", type="primary", width="stretch"):
+                        if usa_man_c and (err_man_c or dt_man_c is None):
+                            st.error(err_man_c)
+                        else:
+                            item_uno = {
+                                "uid": uid,
+                                "nombre": f"{clip['hook']} ({clip['origen']})",
+                                "ruta_mp4": clip["ruta_mp4"],
+                                "titulo_yt_fb": reparar_hashtags_en_titulo_completo(t_yt_edit),
+                                "post_x": clip["post_x"]
+                            }
+                            if usa_man_c and dt_man_c is not None:
+                                item_uno["hora_programada"] = dt_man_c.strftime("%Y-%m-%d %H:%M:%S")
+                            agregar_clips_a_cola_persistente(
+                                nuevos_clips=[item_uno],
+                                modo_clave="auto_aleatorio",
+                                fecha_str=datetime.now().strftime("%Y-%m-%d"),
+                                intervalo_minutos=90,
+                                lista_horas=[]
+                            )
+                            st.toast(f"📅 '{clip['hook']}' enviado a la cola de YT/Meta.")
+                            st.rerun()
+
                     if sel:
-                        clips_elegidos_para_cola.append({
+                        item_sel = {
                             "uid": uid,
                             "nombre": f"{clip['hook']} ({clip['origen']})",
                             "ruta_mp4": clip["ruta_mp4"],
                             "titulo_yt_fb": reparar_hashtags_en_titulo_completo(t_yt_edit),
                             "post_x": clip["post_x"]
-                        })
+                        }
+                        if usa_man_c and dt_man_c is not None:
+                            item_sel["hora_programada"] = dt_man_c.strftime("%Y-%m-%d %H:%M:%S")
+                        clips_elegidos_para_cola.append(item_sel)
                         clips_elegidos_para_borrar.append(clip)
 
                     if clip["project"] != "manual":
@@ -2005,7 +2227,12 @@ with tab_pendientes:
             if not clips_elegidos_para_cola:
                 st.warning("⚠️ Marca la casilla '✅ Elegir' en al menos un clip.")
             else:
-                modo_clave = "horarios_fijos" if "Horarios Fijos" in tipo_prog else "intervalos"
+                if "Auto-espaciado" in tipo_prog:
+                    modo_clave = "auto_aleatorio"
+                elif "Horarios Fijos" in tipo_prog:
+                    modo_clave = "horarios_fijos"
+                else:
+                    modo_clave = "intervalos"
                 lista_horas = [h.strip() for h in horarios_str.split(",") if h.strip()] if horarios_str else []
                 fecha_str = fecha_inicio_obj.strftime("%Y-%m-%d")
 
@@ -2088,15 +2315,42 @@ with tab_programados:
                         incluye_yt=True,
                         key_prefix=f"clip_q_{clip['uid']}"
                     )
-                    if st.button("❌ Quitar de la cola", key=f"rem_cola_{clip['uid']}", width="stretch"):
-                        datos_c = cargar_json_seguro(COLA_JSON_FILE, {})
-                        nuevos_c = [
-                            x for x in datos_c.get("clips", [])
-                            if str(Path(x["ruta_mp4"]).resolve()) != clip["ruta_mp4"]
-                        ]
-                        datos_c["clips"] = nuevos_c
-                        guardar_json_seguro(COLA_JSON_FILE, datos_c)
-                        st.rerun()
+                    try:
+                        dt_ini_cq = datetime.strptime(hora_prog_str, "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        dt_ini_cq = datetime.now() + timedelta(minutes=35)
+                    _, dt_edit_cq, err_edit_cq = render_selector_fecha_hora_tarjeta(
+                        key_prefix=f"colaclip_fh_{clip['uid']}",
+                        modo="cola",
+                        dt_inicial=dt_ini_cq,
+                        max_dias=28
+                    )
+                    cq_b1, cq_b2 = st.columns(2)
+                    with cq_b1:
+                        if st.button("💾 Actualizar horario", key=f"upd_cola_{clip['uid']}", width="stretch"):
+                            if err_edit_cq or dt_edit_cq is None:
+                                st.error(err_edit_cq)
+                            else:
+                                datos_c = cargar_json_seguro(COLA_JSON_FILE, {})
+                                for x in datos_c.get("clips", []):
+                                    if str(Path(x["ruta_mp4"]).resolve()) == clip["ruta_mp4"]:
+                                        x["hora_programada"] = dt_edit_cq.strftime("%Y-%m-%d %H:%M:%S")
+                                datos_c["clips"] = sorted(
+                                    datos_c.get("clips", []),
+                                    key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59")
+                                )
+                                guardar_json_seguro(COLA_JSON_FILE, datos_c)
+                                st.rerun()
+                    with cq_b2:
+                        if st.button("❌ Quitar de la cola", key=f"rem_cola_{clip['uid']}", width="stretch"):
+                            datos_c = cargar_json_seguro(COLA_JSON_FILE, {})
+                            nuevos_c = [
+                                x for x in datos_c.get("clips", [])
+                                if str(Path(x["ruta_mp4"]).resolve()) != clip["ruta_mp4"]
+                            ]
+                            datos_c["clips"] = nuevos_c
+                            guardar_json_seguro(COLA_JSON_FILE, datos_c)
+                            st.rerun()
 
 with tab_propio:
     st.subheader("📤 Agregar un Clip Propio o Descargado a la Cola de Pendientes")
@@ -2297,7 +2551,7 @@ with tab_memes:
                 with cm_i1:
                     tipo_prog_img = st.radio(
                         "Modo de horario para memes:",
-                        options=["📅 Horarios Fijos del Reloj", "⏱️ Por Intervalos"],
+                        options=["🎲 Auto-espaciado aleatorio (1h–2h)", "📅 Horarios Fijos del Reloj", "⏱️ Por Intervalos"],
                         key="rad_prog_img"
                     )
                     dia_prog_img = st.radio(
@@ -2314,7 +2568,11 @@ with tab_memes:
 
                 with cm_i2:
                     hora_act_img = datetime.now().strftime("%H:%M")
-                    if "Horarios Fijos" in tipo_prog_img:
+                    if "Auto-espaciado" in tipo_prog_img:
+                        horas_img_str = ""
+                        interv_img = 90
+                        st.info("🎲 **Automático:** cada imagen sin fecha manual se encadena **+1h a +2h** tras la última en cola.")
+                    elif "Horarios Fijos" in tipo_prog_img:
                         horas_img_str = st.text_input(
                             f"Horas del reloj (Memes) — 🕒 Hora actual: {hora_act_img}",
                             value=cfg_mem.get("horarios_memes_str", "09:30, 11:30, 14:30, 17:30, 19:30, 21:30"),
@@ -2393,15 +2651,48 @@ with tab_memes:
                             key=f"cap_im_{pid}"
                         )
 
+                        usa_man_im, dt_man_im, err_man_im = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"mimg_fh_{pid}",
+                            modo="disponible",
+                            texto_auto="⏱️ Auto: +1h a 2h tras el último en cola",
+                            max_dias=28
+                        )
+                        if st.button("➕ Enviar a Cola (Meta)", key=f"mimg_send1_{pid}", type="primary", width="stretch"):
+                            if usa_man_im and (err_man_im or dt_man_im is None):
+                                st.error(err_man_im)
+                            else:
+                                item_im_1 = {
+                                    "id": pid,
+                                    "categoria": cat_badge,
+                                    "nombre": f"[{cat_badge}] {nuevo_txt_blanco[:32] or pid}",
+                                    "titulo_imagen": nuevo_txt_blanco,
+                                    "ruta_jpg": str(Path(p_item["ruta_jpg"]).resolve()),
+                                    "caption_completo": reparar_hashtags_en_titulo_completo(nuevo_cap)
+                                }
+                                if usa_man_im and dt_man_im is not None:
+                                    item_im_1["hora_programada"] = dt_man_im.strftime("%Y-%m-%d %H:%M:%S")
+                                agregar_memes_a_cola_persistente(
+                                    nuevos_memes=[item_im_1],
+                                    modo_clave="auto_aleatorio",
+                                    fecha_str=datetime.now().strftime("%Y-%m-%d"),
+                                    intervalo_minutos=90,
+                                    lista_horas=[]
+                                )
+                                st.toast("🖼️ Imagen enviada a la cola programada.")
+                                st.rerun()
+
                         if sel_im:
-                            imgs_elegidas_cola.append({
+                            item_im_s = {
                                 "id": pid,
                                 "categoria": cat_badge,
                                 "nombre": f"[{cat_badge}] {nuevo_txt_blanco[:32] or pid}",
                                 "titulo_imagen": nuevo_txt_blanco,
                                 "ruta_jpg": str(Path(p_item["ruta_jpg"]).resolve()),
                                 "caption_completo": reparar_hashtags_en_titulo_completo(nuevo_cap)
-                            })
+                            }
+                            if usa_man_im and dt_man_im is not None:
+                                item_im_s["hora_programada"] = dt_man_im.strftime("%Y-%m-%d %H:%M:%S")
+                            imgs_elegidas_cola.append(item_im_s)
                             ids_elegidos_borrar.append(pid)
 
                         bi_1, bi_2, bi_3 = st.columns(3)
@@ -2440,7 +2731,12 @@ with tab_memes:
                 if not imgs_elegidas_cola:
                     st.warning("⚠️ Marca '✅ Elegir' en al menos una imagen para programarla.")
                 else:
-                    modo_c_img = "horarios_fijos" if "Horarios Fijos" in tipo_prog_img else "intervalos"
+                    if "Auto-espaciado" in tipo_prog_img:
+                        modo_c_img = "auto_aleatorio"
+                    elif "Horarios Fijos" in tipo_prog_img:
+                        modo_c_img = "horarios_fijos"
+                    else:
+                        modo_c_img = "intervalos"
                     lista_h_img = [h.strip() for h in horas_img_str.split(",") if h.strip()] if horas_img_str else []
                     f_img_str = fecha_img_obj.strftime("%Y-%m-%d")
 
@@ -2523,14 +2819,41 @@ with tab_memes:
                             incluye_yt=False,
                             key_prefix=f"mimg_q_{idx}"
                         )
-                        if st.button("❌ Devolver a Bandeja", key=f"rem_m_cola_{idx}", width="stretch"):
-                            datos_cm = cargar_json_seguro(COLA_PROG_MEMES_FILE, {})
-                            datos_cm["memes"] = [
-                                x for x in datos_cm.get("memes", [])
-                                if str(Path(x["ruta_jpg"]).resolve()) != m_prog["ruta_jpg"]
-                            ]
-                            guardar_json_seguro(COLA_PROG_MEMES_FILE, datos_cm)
-                            st.rerun()
+                        try:
+                            dt_ini_mq = datetime.strptime(hora_p, "%Y-%m-%d %H:%M:%S")
+                        except Exception:
+                            dt_ini_mq = datetime.now() + timedelta(minutes=35)
+                        _, dt_edit_mq, err_edit_mq = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"colamimg_fh_{idx}_{m_prog.get('id', idx)}",
+                            modo="cola",
+                            dt_inicial=dt_ini_mq,
+                            max_dias=28
+                        )
+                        mq_b1, mq_b2 = st.columns(2)
+                        with mq_b1:
+                            if st.button("💾 Actualizar horario", key=f"upd_m_cola_{idx}", width="stretch"):
+                                if err_edit_mq or dt_edit_mq is None:
+                                    st.error(err_edit_mq)
+                                else:
+                                    datos_cm = cargar_json_seguro(COLA_PROG_MEMES_FILE, {})
+                                    for x in datos_cm.get("memes", []):
+                                        if str(Path(x["ruta_jpg"]).resolve()) == m_prog["ruta_jpg"]:
+                                            x["hora_programada"] = dt_edit_mq.strftime("%Y-%m-%d %H:%M:%S")
+                                    datos_cm["memes"] = sorted(
+                                        datos_cm.get("memes", []),
+                                        key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59")
+                                    )
+                                    guardar_json_seguro(COLA_PROG_MEMES_FILE, datos_cm)
+                                    st.rerun()
+                        with mq_b2:
+                            if st.button("❌ Devolver a Bandeja", key=f"rem_m_cola_{idx}", width="stretch"):
+                                datos_cm = cargar_json_seguro(COLA_PROG_MEMES_FILE, {})
+                                datos_cm["memes"] = [
+                                    x for x in datos_cm.get("memes", [])
+                                    if str(Path(x["ruta_jpg"]).resolve()) != m_prog["ruta_jpg"]
+                                ]
+                                guardar_json_seguro(COLA_PROG_MEMES_FILE, datos_cm)
+                                st.rerun()
 
     with subtab_pub_img:
         st.markdown(f"#### ✅ Historial de Memes, Noticias y Curiosidades Publicados ({len(lista_memes_publicados)})")
@@ -2609,7 +2932,7 @@ with tab_vmemes:
                 with cvm_1:
                     tipo_prog_vm = st.radio(
                         "Modo de horario para videos meme:",
-                        options=["📅 Horarios Fijos del Reloj", "⏱️ Por Intervalos"],
+                        options=["🎲 Auto-espaciado aleatorio (1h–2h)", "📅 Horarios Fijos del Reloj", "⏱️ Por Intervalos"],
                         key="rad_prog_vm"
                     )
                     dia_prog_vm = st.radio(
@@ -2626,7 +2949,11 @@ with tab_vmemes:
 
                 with cvm_2:
                     hora_act_vm = datetime.now().strftime("%H:%M")
-                    if "Horarios Fijos" in tipo_prog_vm:
+                    if "Auto-espaciado" in tipo_prog_vm:
+                        horas_vm_str = ""
+                        interv_vm = 90
+                        st.info("🎲 **Automático:** cada video meme sin fecha manual se encadena **+1h a +2h** tras el último en cola.")
+                    elif "Horarios Fijos" in tipo_prog_vm:
                         horas_vm_str = st.text_input(
                             f"Horas del reloj (Videos Meme) — 🕒 Hora actual: {hora_act_vm}",
                             value=cfg_mem.get("horarios_vmemes_str", "10:30, 13:30, 16:30, 19:00, 21:00"),
@@ -2705,13 +3032,44 @@ with tab_vmemes:
                             key=f"tit_vm_{vid_id}"
                         )
 
+                        usa_man_vm, dt_man_vm, err_man_vm = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"vmem_fh_{vid_id}",
+                            modo="disponible",
+                            texto_auto="⏱️ Auto: +1h a 2h tras el último en cola",
+                            max_dias=28
+                        )
+                        if st.button("➕ Enviar a Cola (YT/Meta)", key=f"vmem_send1_{vid_id}", type="primary", width="stretch"):
+                            if usa_man_vm and (err_man_vm or dt_man_vm is None):
+                                st.error(err_man_vm)
+                            else:
+                                item_vm_1 = {
+                                    "id": vid_id,
+                                    "nombre": f"[VIDEO MEME] {t_vm_edit[:32] or vid_id}",
+                                    "ruta_mp4": str(Path(vm_item["ruta_mp4"]).resolve()),
+                                    "titulo_yt_fb": reparar_hashtags_en_titulo_completo(t_vm_edit)
+                                }
+                                if usa_man_vm and dt_man_vm is not None:
+                                    item_vm_1["hora_programada"] = dt_man_vm.strftime("%Y-%m-%d %H:%M:%S")
+                                agregar_vmemes_a_cola_persistente(
+                                    nuevos_vmemes=[item_vm_1],
+                                    modo_clave="auto_aleatorio",
+                                    fecha_str=datetime.now().strftime("%Y-%m-%d"),
+                                    intervalo_minutos=90,
+                                    lista_horas=[]
+                                )
+                                st.toast("🎥 Video meme enviado a la cola.")
+                                st.rerun()
+
                         if sel_vm:
-                            vms_elegidos_cola.append({
+                            item_vm_s = {
                                 "id": vid_id,
                                 "nombre": f"[VIDEO MEME] {t_vm_edit[:32] or vid_id}",
                                 "ruta_mp4": str(Path(vm_item["ruta_mp4"]).resolve()),
                                 "titulo_yt_fb": reparar_hashtags_en_titulo_completo(t_vm_edit)
-                            })
+                            }
+                            if usa_man_vm and dt_man_vm is not None:
+                                item_vm_s["hora_programada"] = dt_man_vm.strftime("%Y-%m-%d %H:%M:%S")
+                            vms_elegidos_cola.append(item_vm_s)
                             ids_vm_borrar.append(vid_id)
 
                         bvm_1, bvm_2 = st.columns(2)
@@ -2753,7 +3111,12 @@ with tab_vmemes:
                 if not vms_elegidos_cola:
                     st.warning("⚠️ Marca '✅ Elegir' en al menos un video meme para programarlo.")
                 else:
-                    modo_c_vm = "horarios_fijos" if "Horarios Fijos" in tipo_prog_vm else "intervalos"
+                    if "Auto-espaciado" in tipo_prog_vm:
+                        modo_c_vm = "auto_aleatorio"
+                    elif "Horarios Fijos" in tipo_prog_vm:
+                        modo_c_vm = "horarios_fijos"
+                    else:
+                        modo_c_vm = "intervalos"
                     lista_h_vm = [h.strip() for h in horas_vm_str.split(",") if h.strip()] if horas_vm_str else []
                     f_vm_str = fecha_vm_obj.strftime("%Y-%m-%d")
 
@@ -2836,14 +3199,41 @@ with tab_vmemes:
                             incluye_yt=True,
                             key_prefix=f"vmem_q_{idx}"
                         )
-                        if st.button("❌ Devolver a Bandeja", key=f"rem_vm_cola_{idx}", width="stretch"):
-                            datos_cvm = cargar_json_seguro(COLA_PROG_VMEMES_FILE, {})
-                            datos_cvm["videos_meme"] = [
-                                x for x in datos_cvm.get("videos_meme", [])
-                                if str(Path(x["ruta_mp4"]).resolve()) != vm_prog["ruta_mp4"]
-                            ]
-                            guardar_json_seguro(COLA_PROG_VMEMES_FILE, datos_cvm)
-                            st.rerun()
+                        try:
+                            dt_ini_vmq = datetime.strptime(hora_p, "%Y-%m-%d %H:%M:%S")
+                        except Exception:
+                            dt_ini_vmq = datetime.now() + timedelta(minutes=35)
+                        _, dt_edit_vmq, err_edit_vmq = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"colavmem_fh_{idx}_{vm_prog.get('id', idx)}",
+                            modo="cola",
+                            dt_inicial=dt_ini_vmq,
+                            max_dias=28
+                        )
+                        vmq_b1, vmq_b2 = st.columns(2)
+                        with vmq_b1:
+                            if st.button("💾 Actualizar horario", key=f"upd_vm_cola_{idx}", width="stretch"):
+                                if err_edit_vmq or dt_edit_vmq is None:
+                                    st.error(err_edit_vmq)
+                                else:
+                                    datos_cvm = cargar_json_seguro(COLA_PROG_VMEMES_FILE, {})
+                                    for x in datos_cvm.get("videos_meme", []):
+                                        if str(Path(x["ruta_mp4"]).resolve()) == vm_prog["ruta_mp4"]:
+                                            x["hora_programada"] = dt_edit_vmq.strftime("%Y-%m-%d %H:%M:%S")
+                                    datos_cvm["videos_meme"] = sorted(
+                                        datos_cvm.get("videos_meme", []),
+                                        key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59")
+                                    )
+                                    guardar_json_seguro(COLA_PROG_VMEMES_FILE, datos_cvm)
+                                    st.rerun()
+                        with vmq_b2:
+                            if st.button("❌ Devolver a Bandeja", key=f"rem_vm_cola_{idx}", width="stretch"):
+                                datos_cvm = cargar_json_seguro(COLA_PROG_VMEMES_FILE, {})
+                                datos_cvm["videos_meme"] = [
+                                    x for x in datos_cvm.get("videos_meme", [])
+                                    if str(Path(x["ruta_mp4"]).resolve()) != vm_prog["ruta_mp4"]
+                                ]
+                                guardar_json_seguro(COLA_PROG_VMEMES_FILE, datos_cvm)
+                                st.rerun()
 
     with subtab_vm_pub:
         st.markdown(f"#### ✅ Historial de Videos Meme Publicados ({len(lista_vmemes_publicados)})")
@@ -2859,3 +3249,247 @@ with tab_vmemes:
                         if Path(vm_pub.get("ruta_mp4", "")).exists():
                             st.video(vm_pub["ruta_mp4"])
                         st.caption(vm_pub.get("titulo_yt_fb", ""))
+
+# =========================================================
+# PESTAÑA 9: PROGRAMADOR EXCLUSIVO DE TIKTOK STUDIO (AISLADO)
+# =========================================================
+with tab_tiktok:
+    datos_cola_tk = cargar_json_seguro(COLA_TIKTOK_FILE, {"clips": []})
+    lista_cola_tk = sorted(
+        list(datos_cola_tk.get("clips", [])),
+        key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59")
+    )
+    dict_prog_tk = cargar_json_seguro(PROGRAMADOS_TIKTOK_FILE, {})
+    lista_prog_tk = list(reversed(list(dict_prog_tk.values())))
+    est_tk = cargar_json_seguro(ESTADO_TIKTOK_FILE, {})
+
+    rutas_en_cola_tk = {str(Path(x["ruta_mp4"]).resolve()) for x in lista_cola_tk if x.get("ruta_mp4")}
+    rutas_en_prog_tk = set(dict_prog_tk.keys())
+
+    st.subheader(
+        f"🎵 TikTok Studio — Programación Exclusiva "
+        f"({len(lista_cola_tk)} en cola | {len(lista_prog_tk)} programados)"
+    )
+    st.caption(
+        "🔒 Módulo 100% aislado de YouTube y Meta. Solo programa videos en TikTok Studio (jamás publica directo). "
+        "Espaciado automático por defecto: +3h a +4h aleatorias."
+    )
+
+    subtab_tk_elegir, subtab_tk_cola, subtab_tk_prog = st.tabs([
+        "📥 9.1 Elegir Clips y Horario",
+        "📅 9.2 Cola Exclusiva TikTok",
+        "✅ 9.3 Programados TikTok"
+    ])
+
+    # === 9.1 ELEGIR CLIPS Y HORARIO INDIVIDUAL POR TARJETA ===
+    with subtab_tk_elegir:
+        reusar_tk = st.checkbox(
+            "♻️ Mostrar también clips ya enviados a la cola o programados en TikTok",
+            value=False,
+            key="chk_reusar_clips_tk"
+        )
+        clips_disponibles_tk = [
+            c for c in todos_clips
+            if reusar_tk or (c["ruta_mp4"] not in rutas_en_cola_tk and c["ruta_mp4"] not in rutas_en_prog_tk)
+        ]
+
+        if not clips_disponibles_tk:
+            st.info("No hay clips disponibles sin enviar a TikTok. Activa el checkbox de arriba si quieres reutilizar alguno.")
+        else:
+            por_pag_tk = 9
+            total_pags_tk = max(1, (len(clips_disponibles_tk) + por_pag_tk - 1) // por_pag_tk)
+            pag_tk = 1
+            if total_pags_tk > 1:
+                pag_tk = int(st.number_input(
+                    f"Página TikTok (1–{total_pags_tk}):",
+                    min_value=1,
+                    max_value=total_pags_tk,
+                    value=1,
+                    step=1,
+                    key="pag_tk_elegir"
+                ))
+            ini_tk = (pag_tk - 1) * por_pag_tk
+            clips_pag_tk = clips_disponibles_tk[ini_tk:ini_tk + por_pag_tk]
+
+            cols_tk = st.columns(3)
+            for idx_t, clip in enumerate(clips_pag_tk):
+                uid_tk = clip["uid"]
+                with cols_tk[idx_t % 3]:
+                    with st.container(border=True):
+                        st.markdown(f"**🎵 `{clip['hook']}`**")
+                        st.caption(f"{clip['origen']} | ⏱️ {clip['rango_str']}")
+                        st.video(clip["ruta_mp4"])
+
+                        desc_tk = st.text_area(
+                            "Descripción y #hashtags TikTok:",
+                            value=clip["titulo_yt_fb"],
+                            height=85,
+                            key=f"tk_desc_{uid_tk}"
+                        )
+                        usa_man_tk, dt_man_tk, err_man_tk = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"tk_fh_{uid_tk}",
+                            modo="disponible",
+                            texto_auto="⏱️ Auto: +3h a 4h tras el último en cola/programado",
+                            max_dias=10
+                        )
+
+                        if st.button("➕ Enviar a Cola TikTok", key=f"tk_add_{uid_tk}", type="primary", width="stretch"):
+                            if usa_man_tk and (err_man_tk or dt_man_tk is None):
+                                st.error(err_man_tk)
+                            elif not desc_tk.strip():
+                                st.error("La descripción de TikTok no puede estar vacía.")
+                            else:
+                                d_cola = cargar_json_seguro(COLA_TIKTOK_FILE, {"clips": []})
+                                d_prog_tk_act = cargar_json_seguro(PROGRAMADOS_TIKTOK_FILE, {})
+                                existentes_tk = [
+                                    x for x in d_cola.get("clips", [])
+                                    if str(Path(x["ruta_mp4"]).resolve()) != clip["ruta_mp4"]
+                                ]
+                                dt_final_tk = (
+                                    dt_man_tk
+                                    if (usa_man_tk and dt_man_tk is not None)
+                                    else calcular_siguiente_horario_auto(
+                                        existentes_tk,
+                                        min_minutos=180,
+                                        max_minutos=240,
+                                        historial_programados=d_prog_tk_act,
+                                        multiplo_min=5
+                                    )
+                                )
+                                max_limite_tk = datetime.now() + timedelta(days=10)
+                                if dt_final_tk > max_limite_tk:
+                                    st.warning(
+                                        f"⚠️ El horario calculado ({dt_final_tk.strftime('%d/%m %H:%M')}) supera el límite máximo "
+                                        f"de 10 días de TikTok Studio ({max_limite_tk.strftime('%d/%m %H:%M')}). "
+                                        "Fija una fecha/hora manual dentro de los próximos 10 días."
+                                    )
+                                else:
+                                    existentes_tk.append({
+                                        "uid": uid_tk,
+                                        "nombre": f"{clip['hook']} ({clip['origen']})",
+                                        "ruta_mp4": clip["ruta_mp4"],
+                                        "descripcion": reparar_hashtags_en_titulo_completo(desc_tk.strip()),
+                                        "hora_programada": dt_final_tk.strftime("%Y-%m-%d %H:%M:%S"),
+                                        "estado": "pendiente",
+                                    })
+                                    existentes_tk.sort(key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59"))
+                                    d_cola["clips"] = existentes_tk
+                                    guardar_json_seguro(COLA_TIKTOK_FILE, d_cola)
+                                    st.toast(f"🎵 '{clip['hook']}' enviado a la cola de TikTok ({dt_final_tk.strftime('%d/%m %H:%M')}).")
+                                    st.rerun()
+
+    # === 9.2 COLA EXCLUSIVA TIKTOK ===
+    with subtab_tk_cola:
+        st.markdown(f"#### 📅 Cola Exclusiva de TikTok Studio ({len(lista_cola_tk)} en cola)")
+
+        btk1, btk2, btk3, btk4, btk5 = st.columns([1.2, 1.0, 1.6, 0.9, 0.8])
+        with btk1:
+            if st.button("🔑 Conectar TikTok Studio", key="btn_tk_login", width="stretch"):
+                subprocess.Popen([sys.executable, "modulo8_tiktok_studio.py", "login"], creationflags=FLAGS_SUBPROCESO)
+                st.toast("🔑 Navegador abierto en TikTok Studio. Inicia sesión y ciérralo al terminar.")
+        with btk2:
+            if st.button("🧪 Dry-Run TikTok", key="btn_tk_dryrun", width="stretch"):
+                subprocess.Popen(
+                    [sys.executable, "modulo8_tiktok_studio.py", "programar", "--dry-run"],
+                    creationflags=FLAGS_SUBPROCESO
+                )
+                st.toast("🧪 Ejecutando Dry-Run en TikTok Studio (guardará capturas en ./data/debug_bot/tiktok/).")
+        with btk3:
+            if st.button("🎵 ACTIVAR PROGRAMACIÓN EN TIKTOK STUDIO", key="btn_tk_run", type="primary", width="stretch"):
+                subprocess.Popen(
+                    [sys.executable, "modulo8_tiktok_studio.py", "programar"],
+                    creationflags=FLAGS_SUBPROCESO
+                )
+                st.toast("🎵 Programando cola exclusiva en TikTok Studio (solo modo Programar)...")
+        with btk4:
+            if st.button("🗑️ Vaciar cola", key="btn_tk_clear", width="stretch"):
+                if COLA_TIKTOK_FILE.exists():
+                    os.remove(COLA_TIKTOK_FILE)
+                st.rerun()
+        with btk5:
+            if st.button("🔄 Estado", key="btn_tk_refresh", width="stretch"):
+                st.rerun()
+
+        if est_tk:
+            if est_tk.get("activo"):
+                st.info(f"🟢 **TikTok Studio:** {est_tk.get('estado', '')} ({est_tk.get('actualizado', '')})")
+            else:
+                st.caption(f"Estado TikTok ({est_tk.get('actualizado', '-')}): {est_tk.get('estado', 'Sin actividad')}")
+
+        if not lista_cola_tk:
+            st.info("No hay videos en la cola exclusiva de TikTok. Ve a la sub-pestaña 9.1 para elegir clips y horarios.")
+        else:
+            cols_tkq = st.columns(3)
+            for idx_q, tk_item in enumerate(lista_cola_tk):
+                ruta_tk_i = str(Path(tk_item["ruta_mp4"]).resolve())
+                hora_tk_str = tk_item.get("hora_programada", "")
+                try:
+                    dt_act_tk = datetime.strptime(hora_tk_str, "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    dt_act_tk = datetime.now() + timedelta(minutes=35)
+
+                with cols_tkq[idx_q % 3]:
+                    with st.container(border=True):
+                        st.markdown(f"**🕒 #{idx_q+1} — `{tk_item.get('nombre', 'Clip TikTok')}`**")
+                        st.info(f"⏰ Programado: `{hora_tk_str}`")
+                        if tk_item.get("estado") == "fallo" and tk_item.get("ultimo_error"):
+                            st.error(f"❌ Último fallo: {tk_item['ultimo_error']}")
+                        if Path(ruta_tk_i).exists():
+                            st.video(ruta_tk_i)
+                        st.caption(tk_item.get("descripcion", ""))
+
+                        _, dt_new_tk, err_new_tk = render_selector_fecha_hora_tarjeta(
+                            key_prefix=f"tk_q_fh_{idx_q}_{tk_item.get('uid', idx_q)}",
+                            modo="cola",
+                            dt_inicial=dt_act_tk,
+                            max_dias=10
+                        )
+
+                        ba1, ba2 = st.columns(2)
+                        with ba1:
+                            if st.button("💾 Actualizar horario", key=f"tk_q_save_{idx_q}_{tk_item.get('uid', idx_q)}", width="stretch"):
+                                if err_new_tk or dt_new_tk is None:
+                                    st.error(err_new_tk)
+                                else:
+                                    d_c = cargar_json_seguro(COLA_TIKTOK_FILE, {"clips": []})
+                                    for x in d_c.get("clips", []):
+                                        if str(Path(x["ruta_mp4"]).resolve()) == ruta_tk_i:
+                                            x["hora_programada"] = dt_new_tk.strftime("%Y-%m-%d %H:%M:%S")
+                                            x["estado"] = "pendiente"
+                                            x.pop("ultimo_error", None)
+                                    d_c["clips"].sort(key=lambda x: x.get("hora_programada", "9999-12-31 23:59:59"))
+                                    guardar_json_seguro(COLA_TIKTOK_FILE, d_c)
+                                    st.rerun()
+                        with ba2:
+                            if st.button("❌ Quitar", key=f"tk_q_del_{idx_q}_{tk_item.get('uid', idx_q)}", width="stretch"):
+                                d_c = cargar_json_seguro(COLA_TIKTOK_FILE, {"clips": []})
+                                d_c["clips"] = [
+                                    x for x in d_c.get("clips", [])
+                                    if str(Path(x["ruta_mp4"]).resolve()) != ruta_tk_i
+                                ]
+                                guardar_json_seguro(COLA_TIKTOK_FILE, d_c)
+                                st.rerun()
+
+    # === 9.3 PROGRAMADOS TIKTOK ===
+    with subtab_tk_prog:
+        st.markdown(f"#### ✅ Historial de Videos Programados en TikTok Studio ({len(lista_prog_tk)})")
+        if not lista_prog_tk:
+            st.info("Todavía no hay videos registrados como programados en TikTok Studio.")
+        else:
+            cols_tkp = st.columns(3)
+            for idx_p, tk_pub in enumerate(lista_prog_tk):
+                ruta_pub_tk = str(Path(tk_pub.get("ruta_mp4", "")).resolve()) if tk_pub.get("ruta_mp4") else ""
+                with cols_tkp[idx_p % 3]:
+                    with st.container(border=True):
+                        st.markdown(f"**✅ `{tk_pub.get('nombre', 'Video TikTok')}`**")
+                        st.caption(
+                            f"⏰ Programado para: **{tk_pub.get('hora_programada', '-')}** | "
+                            f"Registrado: {tk_pub.get('fecha_registro', '-')}"
+                        )
+                        st.caption(tk_pub.get("descripcion", ""))
+                        if st.button("↩️ Devolver a disponibles", key=f"tk_unpub_{idx_p}", width="stretch"):
+                            d_pub = cargar_json_seguro(PROGRAMADOS_TIKTOK_FILE, {})
+                            if ruta_pub_tk in d_pub:
+                                del d_pub[ruta_pub_tk]
+                                guardar_json_seguro(PROGRAMADOS_TIKTOK_FILE, d_pub)
+                                st.rerun()
