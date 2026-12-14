@@ -709,6 +709,11 @@ def obtener_mapa_programados() -> dict[str, dict]:
             "total_en_cola": len(clips_en_cola),
             "hora_programada": hora_prog,
             "titulo_cola": item.get("titulo_yt_fb", ""),
+            "uid": item.get("uid", ruta_norm),
+            "estado_redes": item.get("estado_redes", {}),
+            "errores_redes": item.get("errores_redes", {}),
+            "ultimo_intento": item.get("ultimo_intento", ""),
+            "debug_captura": item.get("debug_captura", ""),
         }
     return mapa
 
@@ -730,7 +735,11 @@ def obtener_mapa_memes_programados() -> dict[str, dict]:
             "nombre": item.get("nombre", "Meme GTA 6"),
             "caption_completo": item.get("caption_completo", ""),
             "ruta_jpg": ruta_norm,
-            "id": item.get("id", "")
+            "id": item.get("id", "") or ruta_norm,
+            "estado_redes": item.get("estado_redes", {}),
+            "errores_redes": item.get("errores_redes", {}),
+            "ultimo_intento": item.get("ultimo_intento", ""),
+            "debug_captura": item.get("debug_captura", ""),
         }
     return mapa
 
@@ -752,9 +761,100 @@ def obtener_mapa_vmemes_programados() -> dict[str, dict]:
             "nombre": item.get("nombre", "Video Meme GTA 6"),
             "titulo_yt_fb": item.get("titulo_yt_fb", ""),
             "ruta_mp4": ruta_norm,
-            "id": item.get("id", "")
+            "id": item.get("id", "") or ruta_norm,
+            "estado_redes": item.get("estado_redes", {}),
+            "errores_redes": item.get("errores_redes", {}),
+            "ultimo_intento": item.get("ultimo_intento", ""),
+            "debug_captura": item.get("debug_captura", ""),
         }
     return mapa
+
+def mostrar_aviso_fallos_cola(lista_estados_redes: list[dict], etiqueta: str):
+    fallos_yt = sum(1 for est in lista_estados_redes if est.get("yt") == "fallo")
+    fallos_meta = sum(1 for est in lista_estados_redes if est.get("meta") == "fallo")
+    total_items_fallo = sum(1 for est in lista_estados_redes if "fallo" in est.values())
+    if total_items_fallo > 0:
+        detalle = []
+        if fallos_yt:
+            detalle.append(f"YouTube: **{fallos_yt}**")
+        if fallos_meta:
+            detalle.append(f"Meta: **{fallos_meta}**")
+        st.warning(
+            f"⚠️ **{total_items_fallo} tarea(s) de {etiqueta} tuvieron fallos** ({' | '.join(detalle)}). "
+            "Usa los botones de reintento puntual en cada tarjeta para rehacer solo la red que falló sin duplicar las demás."
+        )
+
+def renderizar_estado_y_reintento_redes(
+    tipo_cola: str,
+    item_id: str,
+    estado_redes: dict,
+    errores_redes: dict,
+    incluye_yt: bool,
+    key_prefix: str
+):
+    est = estado_redes or {}
+    errs = errores_redes or {}
+    if not est and not errs:
+        return
+
+    def _fmt_red(nombre: str, clave: str) -> str:
+        val = est.get(clave, "pendiente")
+        if val == "ok":
+            return f"{nombre}: ✅ OK"
+        if val == "fallo":
+            mot = errs.get(clave, "Error desconocido")
+            return f"{nombre}: ❌ Falló — {mot[:90]}"
+        return f"{nombre}: ⏳ Pendiente"
+
+    partes_est = []
+    if incluye_yt:
+        partes_est.append(_fmt_red("YouTube", "yt"))
+    partes_est.append(_fmt_red("Meta", "meta"))
+
+    fallo_yt = incluye_yt and est.get("yt") == "fallo"
+    fallo_meta = est.get("meta") == "fallo"
+
+    if fallo_yt or fallo_meta:
+        st.error(" | ".join(partes_est))
+    else:
+        st.caption(" | ".join(partes_est))
+
+    if fallo_yt and fallo_meta:
+        if st.button("🔁 Rehacer tarea completa", key=f"{key_prefix}_retry_all", type="primary", width="stretch"):
+            subprocess.Popen(
+                [sys.executable, "modulo7_programador_nativo.py", "reintentar", tipo_cola, str(item_id), "ambas"],
+                creationflags=FLAGS_SUBPROCESO
+            )
+            st.toast("🔁 Reintentando YouTube y Meta para esta tarea...")
+        cr1, cr2 = st.columns(2)
+        with cr1:
+            if st.button("🔁 Solo YouTube", key=f"{key_prefix}_retry_yt", width="stretch"):
+                subprocess.Popen(
+                    [sys.executable, "modulo7_programador_nativo.py", "reintentar", tipo_cola, str(item_id), "yt"],
+                    creationflags=FLAGS_SUBPROCESO
+                )
+                st.toast("🔁 Reintentando solo YouTube...")
+        with cr2:
+            if st.button("🔁 Solo Meta", key=f"{key_prefix}_retry_meta", width="stretch"):
+                subprocess.Popen(
+                    [sys.executable, "modulo7_programador_nativo.py", "reintentar", tipo_cola, str(item_id), "meta"],
+                    creationflags=FLAGS_SUBPROCESO
+                )
+                st.toast("🔁 Reintentando solo Meta...")
+    elif fallo_yt:
+        if st.button("🔁 Reintentar solo YouTube", key=f"{key_prefix}_retry_yt", type="primary", width="stretch"):
+            subprocess.Popen(
+                [sys.executable, "modulo7_programador_nativo.py", "reintentar", tipo_cola, str(item_id), "yt"],
+                creationflags=FLAGS_SUBPROCESO
+            )
+            st.toast("🔁 Reintentando solo YouTube...")
+    elif fallo_meta:
+        if st.button("🔁 Reintentar solo Meta", key=f"{key_prefix}_retry_meta", type="primary", width="stretch"):
+            subprocess.Popen(
+                [sys.executable, "modulo7_programador_nativo.py", "reintentar", tipo_cola, str(item_id), "meta"],
+                creationflags=FLAGS_SUBPROCESO
+            )
+            st.toast("🔁 Reintentando solo Meta...")
 
 def recopilar_todos_los_clips() -> list[dict]:
     publicados_dict = cargar_json_seguro(PUBLICADOS_FILE, {})
@@ -1943,6 +2043,11 @@ with tab_programados:
                     os.remove(COLA_JSON_FILE)
                 st.rerun()
 
+        mostrar_aviso_fallos_cola(
+            [c["info_programado"].get("estado_redes", {}) for c in clips_programados],
+            "Clips"
+        )
+
         cols_prog = st.columns(3)
         ahora_dt = datetime.now()
         for idx, clip in enumerate(clips_programados):
@@ -1975,6 +2080,14 @@ with tab_programados:
                     st.info(f"⏰ `{hora_prog_str}` ({falta_str})")
                     st.video(clip["ruta_mp4"])
                     st.caption(info_p.get("titulo_cola") or clip["titulo_yt_fb"])
+                    renderizar_estado_y_reintento_redes(
+                        tipo_cola="clips",
+                        item_id=info_p.get("uid") or clip["uid"],
+                        estado_redes=info_p.get("estado_redes", {}),
+                        errores_redes=info_p.get("errores_redes", {}),
+                        incluye_yt=True,
+                        key_prefix=f"clip_q_{clip['uid']}"
+                    )
                     if st.button("❌ Quitar de la cola", key=f"rem_cola_{clip['uid']}", width="stretch"):
                         datos_c = cargar_json_seguro(COLA_JSON_FILE, {})
                         nuevos_c = [
@@ -2366,6 +2479,11 @@ with tab_memes:
                         os.remove(COLA_PROG_MEMES_FILE)
                     st.rerun()
 
+            mostrar_aviso_fallos_cola(
+                [m.get("estado_redes", {}) for m in lista_memes_programados],
+                "Memes en Imagen"
+            )
+
             cols_mp = st.columns(3)
             ahora_dt = datetime.now()
             for idx, m_prog in enumerate(lista_memes_programados):
@@ -2397,6 +2515,14 @@ with tab_memes:
                         st.info(f"⏰ `{hora_p}` ({falta_s})")
                         st.image(m_prog["ruta_jpg"])
                         st.caption(m_prog["caption_completo"])
+                        renderizar_estado_y_reintento_redes(
+                            tipo_cola="memes_img",
+                            item_id=m_prog.get("id") or m_prog["ruta_jpg"],
+                            estado_redes=m_prog.get("estado_redes", {}),
+                            errores_redes=m_prog.get("errores_redes", {}),
+                            incluye_yt=False,
+                            key_prefix=f"mimg_q_{idx}"
+                        )
                         if st.button("❌ Devolver a Bandeja", key=f"rem_m_cola_{idx}", width="stretch"):
                             datos_cm = cargar_json_seguro(COLA_PROG_MEMES_FILE, {})
                             datos_cm["memes"] = [
@@ -2666,6 +2792,11 @@ with tab_vmemes:
                         os.remove(COLA_PROG_VMEMES_FILE)
                     st.rerun()
 
+            mostrar_aviso_fallos_cola(
+                [v.get("estado_redes", {}) for v in lista_vmemes_programados],
+                "Memes en Video"
+            )
+
             cols_vmp = st.columns(3)
             ahora_dt = datetime.now()
             for idx, vm_prog in enumerate(lista_vmemes_programados):
@@ -2697,6 +2828,14 @@ with tab_vmemes:
                         st.info(f"⏰ `{hora_p}` ({falta_s})")
                         st.video(vm_prog["ruta_mp4"])
                         st.caption(vm_prog["titulo_yt_fb"])
+                        renderizar_estado_y_reintento_redes(
+                            tipo_cola="memes_vid",
+                            item_id=vm_prog.get("id") or vm_prog["ruta_mp4"],
+                            estado_redes=vm_prog.get("estado_redes", {}),
+                            errores_redes=vm_prog.get("errores_redes", {}),
+                            incluye_yt=True,
+                            key_prefix=f"vmem_q_{idx}"
+                        )
                         if st.button("❌ Devolver a Bandeja", key=f"rem_vm_cola_{idx}", width="stretch"):
                             datos_cvm = cargar_json_seguro(COLA_PROG_VMEMES_FILE, {})
                             datos_cvm["videos_meme"] = [
